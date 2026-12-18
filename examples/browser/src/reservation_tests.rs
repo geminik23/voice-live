@@ -339,6 +339,21 @@ async fn party_size_requires_a_committed_value_not_the_models_number() {
     assert!(review(&frame).is_err());
     frame.commit_pending();
     assert_eq!(review(&frame).unwrap().reply.text, "You said 4 people.");
+
+    frame.set_slot(SlotUpdate {
+        slot: "party_size".into(),
+        operation: SlotOperation::Replace,
+        old_value: Some(json!(4)),
+        new_value: json!(5),
+        confidence: 1.0,
+        source_revision: voice_live::Revision(2),
+    });
+    assert!(
+        review(&frame).is_err(),
+        "a pending correction is not evidence"
+    );
+    frame.commit_pending();
+    assert_eq!(review(&frame).unwrap().reply.text, "You said 5 people.");
 }
 
 #[tokio::test(start_paused = true)]

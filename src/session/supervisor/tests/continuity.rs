@@ -640,9 +640,11 @@ async fn corrected_lookup_is_a_new_main_and_old_results_cannot_replace_it() {
             )
             .await;
         assert_ne!(latest.task_id, original.task_id);
+        let corrected = &t.session.state.semantic_frame.slots["time"];
+        assert_eq!(corrected.value, json!("20"));
         assert_eq!(
-            t.session.state.semantic_frame.slot_value("time"),
-            Some(&json!("20"))
+            corrected.status,
+            crate::semantics::SemanticValueStatus::Committed
         );
         if delay > 1000 {
             t.at(10).await;
@@ -708,9 +710,11 @@ async fn withdrawn_candidate_leaves_the_original_execution_intact() {
             );
             t.returned(&original).await;
         }
+        let unchanged = &t.session.state.semantic_frame.slots["time"];
+        assert_eq!(unchanged.value, json!("19"));
         assert_eq!(
-            t.session.state.semantic_frame.slot_value("time"),
-            Some(&json!("19"))
+            unchanged.status,
+            crate::semantics::SemanticValueStatus::Committed
         );
         t.delivered(original.task_id, RESULT).await;
         t.finish(1).await;

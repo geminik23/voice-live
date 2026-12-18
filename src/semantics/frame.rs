@@ -94,7 +94,10 @@ impl SemanticFrame {
             intent.status = SemanticValueStatus::Committed;
         }
         for value in self.slots.values_mut() {
-            if value.status == SemanticValueStatus::Tentative {
+            if matches!(
+                value.status,
+                SemanticValueStatus::Tentative | SemanticValueStatus::Revised
+            ) {
                 value.status = SemanticValueStatus::Committed;
             }
         }

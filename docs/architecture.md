@@ -101,6 +101,7 @@ Logical invalidation ensures correctness even when physical HTTP cancellation is
 1. **Transcript Commit** (`commit_user_turn`)
    Observed partial → stable prefix → semantic complete → `UserTurnCommitted`.
    Task Agent input begins here. Raw partials never enter durable memory.
+   `UserTurnCommitted` promotes both new (`Tentative`) and corrected (`Revised`) slots to `Committed`. Neither pending state qualifies as `CommittedSlot` evidence before that boundary. A withdrawn correction leaves the previous committed value available.
 
 2. **Action Commit** (`on_tool_completed`)
    Strict speech uses invocation-scoped executor observations plus application validation of the exact business receipt and target. `executed && success` is insufficient. The `action_commit` projection from executed/successful tool events remains as session evidence and the `voice_action_commit_total` metric; the runtime's own replies no longer use it as authorization.
