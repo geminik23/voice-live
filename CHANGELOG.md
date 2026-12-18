@@ -4,6 +4,8 @@
 
 ### Added
 
+- Direct hosts can opt into `VoiceSessionBuilder::for_work` to preserve one versioned request across side questions, revise its dependencies and reconcile an uncertain write by its original operation key.
+
 - Hosts can install a per-session `SessionPolicy` through `RuntimePolicies::with_session_policy` to review task replies and authorize bound task tools before execution. Without a policy, the existing renderer contract still applies.
 - A policy can use a committed slot or revalidate one retained execution record for a new reply without invoking the tool again. Reuse cannot extend the record's expiry.
 

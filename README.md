@@ -76,6 +76,8 @@ For a browser check without live STT/TTS, use the [English](examples/browser/con
 - **Playback-based memory.** Client playback reports determine how much of the final assistant reply is kept in memory.
 - **Business outcome checks.** The default renderer checks named outcomes against the current turn's tool records. An unconfirmed write blocks the reply.
 
+Direct Rust hosts can opt into [work sessions](docs/deployment.md#direct-work-sessions) to keep one request alive across side questions. This requires host-supplied semantic decisions, isolated role agents and authorization policies. The examples and default `VoiceRuntime` still use single-main turn handling.
+
 ## Known limitations
 
 - Replies can take several seconds. In one live test, playback stopped 1.5–2.7 seconds after the recognizer picked up a question spoken over the assistant.

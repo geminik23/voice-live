@@ -56,6 +56,8 @@ Module layout of `.`. The `framework` feature (enabled by default) pulls in the 
 |---|---|
 | `view.rs` | Pure `SessionView` projection + `SessionEvidence` storage |
 | `supervisor.rs` | Event orchestration with consumed-audio and speech admission, bounded semantic and compatibility extraction, candidate provenance/journal rollback, dependency-scoped work invalidation, deep-task admission, reply admission (unconfirmed-write check, optional policy review, one retained record and failure text on rejection), retiring a task's queued progress when the task ends, `speech_language` in the turn brief when configured, playback recovery, and worker-finished turn resolution |
+| `work.rs` | Direct host contracts: `WorkHost`, `WorkAgent`, `WorkPolicy`, versioned actions, conditions, questions and operation reconciliation |
+| `supervisor/work.rs` | Opt-in work and foreground routing, condition transitions, execution ownership and delivery tracking |
 | `task_runner.rs` | Manages `ActiveTask` and consumes agent turns. Dropping the stream releases the framework root-turn gate |
 | `tts_worker.rs` | Complete authorized act → cache hook or duplex text admission/audio drain, request/open deadlines, response/format/sequence validation, pre-admission provider error preservation, policy and expiry checks across provider opening, and cancellation registry |
 | `deep_worker.rs` | `DeepWorker` trait, `DeepWorkRequest/Result`, `FakeDeepWorker` for scenarios. No automatic trigger; `VoiceSessionHandle::request_deep_work` sends `DeepWorkRequested`. Results must match a pending task and its original epoch, and use the request's dependencies |

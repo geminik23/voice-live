@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes the runtime's actual architecture and current contracts.
+This document describes the runtime's actual architecture and current contracts. Unless stated otherwise, main-turn cancellation, question hints and playback-driven agent memory refer to `VoiceRuntime` and `VoiceSessionBuilder::new`. Direct hosts can instead select [independent work and execution lifetimes](#independent-work-and-execution-lifetimes) at construction.
 
 ## Overall structure
 
@@ -178,6 +178,20 @@ A partially failed synthesis is never marked synthesis-complete or Full. It inva
 ### Known limitation
 
 When a state transition regenerates a reply, ai-agents (as tested with 1.0.11) **first** stores stale pre-transition text as an assistant message. Because there is no message-kind marker to distinguish it from a tool-call decision, that text remains. Only the final reply is reconciled. A framework `MessageKind` would resolve this.
+
+## Independent work and execution lifetimes
+
+`VoiceSessionBuilder::for_work` uses the same supervisor, transcript boundaries, playback queue, claim gate and ledger. It accepts one host-managed logical request, not a general job queue. It does not change the default configuration or install a conversation model. See [host responsibilities](deployment.md#direct-work-sessions).
+
+| Lifetime | Owner and admission | Terminal boundary |
+|---|---|---|
+| Conversation | Each committed transcript has its own `TurnId`. A semantic proposal may both stop speech and revise the request. | The immediate stop targets the observed speech, not the transcript. A revised Final from the same utterance can still commit once. |
+| Logical work | A `WorkVersion` identifies the request and its condition revision. The host normalizes lookup and approval conditions separately, including absent values. | One effective lookup change replaces the attempt once. An unrelated question can change focus and revoke approval without cancelling the lookup. |
+| Delivery | The original observation retains its owner, epoch and deadline. Each attempt gets fresh clause bindings and speech IDs. | Require full playback of all necessary clauses to open a work question. Only confirmed playback contributes to heard context. A late ACK cannot settle a successor. |
+
+An independent request while busy prompts a priority check rather than replacing the work. A correction candidate holds related output and revokes permission for a new write even after local VAD ends. A withdrawn candidate can release a valid result; silence or interpretation failure alone cannot confirm a correction. An explicit silence preference suppresses delivery until resumed. Stopping a spoken explanation, cancelling pending work, and asking to reverse an existing transaction are separate actions. The last requires a new authorized host operation, not a rollback.
+
+Only an answer to a current, unexpired, fully delivered question can make a write eligible. The host still authorizes the exact effect and supplies an operation key. After dispatch the effect is unknown until the host confirms or rejects it. `WorkPolicy::reconcile` consults the original key, independently of the live attempt; it never promotes a stale receipt to a new result. No automatic retries or durable backend recovery are provided.
 
 ## Claim Gate
 
