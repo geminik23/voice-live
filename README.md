@@ -54,6 +54,8 @@ cargo run -p browser-example -- --config examples/browser/configs/ko/voice-runti
 
 Open `http://localhost:8080`, select **Start session**, allow microphone access, and speak a complete request in the selected language. Headphones are recommended for an initial check. Confirm that a spoken request produces an audible reply, then try speaking over a reply to check interruption. Response and stop recognition can take several seconds; very short Korean replies may be missed. Close the session when finished and stop the server with Ctrl+C.
 
+**Demo booking approval:** Give a name when selecting a returned option. Wait for the full confirmation prompt, then type `BOOK` followed by a space and its six digits in the text box. A spoken yes, an interrupted prompt, or a code after another question does not authorize a booking. Use synthetic details only. This is an in-memory demonstration, not authentication. [Host checks and limits](docs/deployment.md#demo-booking-approval)
+
 **External calls and charges:** microphone audio is streamed to Cartesia after session start, conversation text is sent to OpenAI, and reply text is sent to Cartesia TTS. Streaming can include silence, even while you use typed input. These calls can incur charges; confirm account/voice access and transmission approval before starting. The live configuration requires the keys above and does not silently fall back to a mock task agent. API keys stay on the server; do not put them in committed YAML or browser code.
 
 Windows Edge has recorded microphone/speaker validation. Other browser/device combinations and HTTPS deployments need their own checks; remote microphone access requires HTTPS/WSS. [Live setup and TTS-only diagnosis](docs/deployment.md#cartesia-streaming-stt-and-tts) · [Provider tests and validation limits](docs/testing.md#cartesia-provider-regressions-and-paid-contracts)
@@ -78,7 +80,7 @@ For a browser check without live STT/TTS, use the [English](examples/browser/con
 
 - Replies can take several seconds. In one live test, playback stopped 1.5–2.7 seconds after the recognizer picked up a question spoken over the assistant.
 - In Korean tests, Cartesia Ink Whisper sometimes missed short replies such as "네" or "응".
-- A reply without an `outcome` can claim a business result even when no tool ran.
+- Without a session policy, a reply without an `outcome` can claim a business result even when no tool ran. The browser demo instead limits conversation to a bounded set of composable greetings and questions and constructs business statements from evidence. Other wording can be rejected.
 - The browser example relies on browser echo cancellation. The runtime currently has no server-side echo cancellation, WebRTC, or Opus support.
 - Live microphone and speaker testing has covered Windows with Edge. HTTPS deployments still need live validation. [Platform validation](docs/testing.md#platform-validation)
 

@@ -187,6 +187,32 @@ fn strict_renderer_checks_outcome_against_executed_records_without_model_ids() {
     );
 }
 
+// Compatibility controls: a receipt binding proves the operation, not the meaning of the proposed sentence.
+#[test]
+fn default_renderer_does_not_prove_free_text_or_option_membership() {
+    let cfg = VoiceRuntimeConfig::from_file(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("examples/browser/configs/en/voice-runtime.yaml"),
+    )
+    .unwrap();
+    let renderer = ConfiguredRenderer::new(&cfg.speech.outcomes).unwrap();
+    for text in ["Booked.", r#"{"text":"Booked.","outcome":null}"#] {
+        assert_eq!(renderer.render(text, &[]).unwrap().text, "Booked.");
+    }
+    let mut search = proof();
+    search.operation = "search_availability".into();
+    search.arguments = json!({"date":"2026-12-20","time":"19:00","party_size":4});
+    let mut output = search.arguments.clone();
+    output["status"] = json!("searched");
+    output["options"] = json!([]);
+    search.output = output.to_string();
+    let reply = r#"{"text":"Seats available at 20:00.","outcome":"availability_checked"}"#;
+    assert_eq!(
+        renderer.render(reply, &[search]).unwrap().text,
+        "Seats available at 20:00."
+    );
+}
+
 #[test]
 fn reservation_receipt_binds_optional_backend_defaults_and_changed_requests() {
     let sample = VoiceRuntimeConfig::from_file(
@@ -204,6 +230,14 @@ fn reservation_receipt_binds_optional_backend_defaults_and_changed_requests() {
     p.output = receipt.to_string();
     let proposal = json!({"text":"Booked.","outcome":"reserved"}).to_string();
     assert!(renderer.render(&proposal, &[p.clone()]).is_ok());
+    let mismatch = json!({"text":"Booked at 20:00.","outcome":"reserved"});
+    assert_eq!(
+        renderer
+            .render(&mismatch.to_string(), &[p.clone()])
+            .unwrap()
+            .text,
+        "Booked at 20:00."
+    );
     p.arguments["window_seat_requested"] = json!(true);
     assert!(renderer.render(&proposal, &[p.clone()]).is_err());
 }
@@ -288,6 +322,145 @@ async fn runtime_host_overrides_reach_real_sessions_and_factories_are_per_sessio
     assert_eq!(*texts.lock(), ["Host response.", "Host response."]);
     for session in sessions {
         runtime.close_session(session.session_id).await;
+    }
+}
+
+// A non-reservation host pins the selected revision to the main that produced a reply.
+struct RevisionPolicy {
+    clock: voice_live::clock::ClockRef,
+    revision: Arc<std::sync::atomic::AtomicU64>,
+    active: Mutex<Option<(voice_live::TaskId, u64)>>,
+}
+
+impl voice_live::speech::policy::SessionPolicy for RevisionPolicy {
+    fn begin(&self, request: &AgentTurnRequest, _: &voice_live::semantics::SemanticFrame) {
+        *self.active.lock() = Some((
+            request.task_id,
+            self.revision.load(std::sync::atomic::Ordering::SeqCst),
+        ));
+    }
+    fn input(&self, _: Option<&str>) {}
+    fn invalidate(&self) {
+        *self.active.lock() = None;
+    }
+    fn settled(&self, task: voice_live::TaskId, _: bool) {
+        self.active.lock().take_if(|(id, _)| *id == task);
+    }
+    fn current(&self, task: voice_live::TaskId) -> bool {
+        *self.active.lock()
+            == Some((
+                task,
+                self.revision.load(std::sync::atomic::Ordering::SeqCst),
+            ))
+    }
+    fn allow_tool(&self, _: voice_live::TaskId, _: &str, _: &str, _: &serde_json::Value) -> bool {
+        false
+    }
+    fn review(
+        &self,
+        input: voice_live::speech::policy::ReplyEvidence<'_>,
+    ) -> anyhow::Result<voice_live::speech::policy::ReviewedReply> {
+        anyhow::ensure!(
+            input.proposal == "Hello. Which shipment?",
+            "unknown expression"
+        );
+        Ok(voice_live::speech::policy::ReviewedReply {
+            reply: input.renderer.render(input.proposal, input.current)?,
+            expires_at_us: self.clock.now_us() + 5_000_000,
+            source: voice_live::speech::policy::ReplySource::Current,
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn runtime_session_policy_rechecks_version_and_expiry_before_the_next_clause() {
+    use voice_live::{
+        ClientControlMessage, ClientInput, RuntimePolicies, ServerMessage, VoiceRuntime,
+    };
+    for case in ["revoked", "expired", "valid", "unsupported"] {
+        let texts = Arc::new(Mutex::new(Vec::new()));
+        let mut cfg = config();
+        cfg.dev.allow_text_injection = true;
+        cfg.speech.mock_reply = Some(
+            if case == "unsupported" {
+                "Shipped."
+            } else {
+                "Hello. Which shipment?"
+            }
+            .into(),
+        );
+        let revision = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let version = revision.clone();
+        let created = Arc::new(Mutex::new(Vec::new()));
+        let ids = created.clone();
+        let policies = RuntimePolicies::default().with_session_policy(move |session, clock| {
+            ids.lock().push(session);
+            Arc::new(RevisionPolicy {
+                clock,
+                revision: version.clone(),
+                active: Mutex::new(None),
+            })
+        });
+        let runtime = VoiceRuntime::build_with_policies(
+            cfg,
+            Some(voice_live::SpeechProviders {
+                asr: Arc::new(voice_live::asr::fake::MockAsr::quiet()),
+                tts: Arc::new(RecordingTts(texts.clone())),
+            }),
+            policies,
+        )
+        .await
+        .unwrap();
+        let (tx, mut rx) = mpsc::channel(256);
+        let session = runtime.create_session(tx.clone()).await.unwrap();
+        let other = runtime.create_session(tx).await.unwrap();
+        assert_eq!(*created.lock(), [session.session_id, other.session_id]);
+        assert!(runtime.inject_user_text(session.session_id, "Where is my parcel?"));
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let mut epoch = None;
+        let mut done = None;
+        let mut audio = false;
+        while let Ok(message) = rx.try_recv() {
+            match message {
+                ServerMessage::Binary(_) => audio = true,
+                ServerMessage::Json(msg) if msg["type"] == "speech_started" => {
+                    epoch = msg["speech_epoch"].as_u64()
+                }
+                ServerMessage::Json(msg) if msg["type"] == "speech_done" => done = Some(msg),
+                _ => {}
+            }
+        }
+        if case == "unsupported" {
+            assert!(!audio && done.is_none() && texts.lock().is_empty());
+        } else {
+            assert!(audio);
+            assert_eq!(*texts.lock(), ["Hello."]);
+            let done = done.unwrap();
+            if case == "expired" {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+            if case == "revoked" {
+                revision.store(2, std::sync::atomic::Ordering::SeqCst);
+            }
+            session
+                .input_tx
+                .send(ClientInput::Control(
+                    ClientControlMessage::PlaybackCompleted {
+                        speech_id: serde_json::from_value(done["speech_id"].clone()).unwrap(),
+                        speech_epoch: epoch.unwrap(),
+                    },
+                ))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if case == "valid" {
+                assert_eq!(*texts.lock(), ["Hello.", "Which shipment?"]);
+            } else {
+                assert_eq!(*texts.lock(), ["Hello."]);
+            }
+        }
+        runtime.close_session(session.session_id).await;
+        runtime.close_session(other.session_id).await;
     }
 }
 

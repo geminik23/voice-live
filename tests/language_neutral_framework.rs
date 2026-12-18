@@ -336,6 +336,16 @@ async fn framework_outcome_reply_is_checked_against_executed_tool_without_call_i
     assert_eq!(spoken, ["Please say that again."]);
 }
 
+#[tokio::test(start_paused = true)]
+async fn unguarded_framework_preserves_outcome_free_compatibility() {
+    for reply in ["Created A.", r#"{"text":"Created A.","outcome":null}"#] {
+        assert_eq!(
+            spoken_through_framework(vec![reply.into()]).await,
+            ["Created A."]
+        );
+    }
+}
+
 /// The built-in framework path takes its tools from the host, so a spec that names a host tool builds with that tool and without any demo backend.
 #[tokio::test]
 async fn framework_task_agent_uses_the_tools_the_host_supplies() {

@@ -58,8 +58,8 @@ speech:
   hard_stop_ack_text: "Okay, I stopped."
   backchannel_text: "Mm-hm."
   failure_text: "Sorry, I couldn't prepare a reply. Please say that again."
-  # Outcomes a reply may name.
-  # The model writes the words; the runtime checks the named outcome against the tools executed in that turn.
+  # The demo host reviews conversational text and constructs business speech from matching records.
+  # A booking also requires the next typed BOOK code after full playback; these rules do not grant write access.
   outcomes:
     availability_checked:
       operation: search_availability
@@ -72,6 +72,11 @@ speech:
       receipt_fields: {status: committed}
       bindings: [restaurant_id, date, time, party_size, customer_name, window_seat_requested]
       argument_defaults: {window_seat_requested: false}
+
+tools:
+  effects:
+    search_availability: pure_read
+    reserve_restaurant: transactional_write
 
 agents:
   interaction:

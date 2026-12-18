@@ -15,14 +15,35 @@ use crate::tts::{
     TtsSessionOptions, TtsStream,
 };
 
+type Admission = (
+    crate::ids::TaskId,
+    Arc<dyn crate::speech::policy::SessionPolicy>,
+);
+
+struct PendingSpeech {
+    token: CancellationToken,
+    admission: Option<Admission>,
+}
+
 #[derive(Default)]
 pub struct TtsCancellationRegistry {
-    tokens: Mutex<HashMap<crate::ids::SpeechId, CancellationToken>>,
+    tokens: Mutex<HashMap<crate::ids::SpeechId, PendingSpeech>>,
 }
 
 impl TtsCancellationRegistry {
     pub fn insert(&self, id: crate::ids::SpeechId, token: CancellationToken) {
-        self.tokens.lock().insert(id, token);
+        self.register(id, token, None);
+    }
+
+    pub(super) fn register(
+        &self,
+        id: crate::ids::SpeechId,
+        token: CancellationToken,
+        admission: Option<Admission>,
+    ) {
+        self.tokens
+            .lock()
+            .insert(id, PendingSpeech { token, admission });
     }
 
     pub fn remove(&self, id: &crate::ids::SpeechId) {
@@ -30,14 +51,14 @@ impl TtsCancellationRegistry {
     }
 
     pub fn cancel(&self, id: &crate::ids::SpeechId) {
-        if let Some(token) = self.tokens.lock().get(id) {
-            token.cancel();
+        if let Some(entry) = self.tokens.lock().get(id) {
+            entry.token.cancel();
         }
     }
 
     pub fn cancel_all(&self) {
-        for (_, token) in self.tokens.lock().drain() {
-            token.cancel();
+        for (_, entry) in self.tokens.lock().drain() {
+            entry.token.cancel();
         }
     }
 }
@@ -53,6 +74,7 @@ pub struct TtsWorkerSettings {
 
 struct Response<'a> {
     act: &'a SpeechAct,
+    admission: Option<Admission>,
     token: &'a CancellationToken,
     shutdown: &'a CancellationToken,
     events: &'a mpsc::Sender<VoiceEvent>,
@@ -100,6 +122,11 @@ pub async fn run_tts_worker(
         }
         let response = Response {
             act: &act,
+            admission: registry
+                .tokens
+                .lock()
+                .get(&act.id)
+                .and_then(|p| p.admission.clone()),
             token: &token,
             shutdown: &shutdown,
             events: &event_tx,
@@ -135,7 +162,21 @@ impl Response<'_> {
         }
     }
 
+    fn check_admission(&self) -> anyhow::Result<()> {
+        if let Some((task, policy)) = &self.admission {
+            anyhow::ensure!(policy.current(*task), "speech authorization revoked");
+        }
+        if let Some(expiry) = self.act.expires_at_monotonic_us {
+            anyhow::ensure!(
+                self.meta.new_meta().monotonic_us < expiry,
+                "speech authorization expired"
+            );
+        }
+        Ok(())
+    }
+
     async fn run(&self, tts: &Arc<dyn StreamingTts>) -> anyhow::Result<()> {
+        self.check_admission()?;
         anyhow::ensure!(!self.act.text.trim().is_empty(), "tts input is empty");
         anyhow::ensure!(
             self.act.text.len() <= self.settings.max_input_bytes,
@@ -154,6 +195,7 @@ impl Response<'_> {
             _ = self.cancelled() => anyhow::bail!("tts cancelled"),
             result = tokio::time::timeout(self.settings.open_timeout, tts.try_cached_synthesis(&request, self.token.clone())) => result.map_err(|_| anyhow::anyhow!("tts cache lookup timed out"))?,
         };
+        self.check_admission()?;
         if let Some(events) = cached {
             return self.drain_bounded(events).await;
         }
@@ -179,16 +221,20 @@ impl Response<'_> {
             mut events,
             mut control,
         } = session;
-        // Input operations are nonblocking admissions; provider I/O runs independently of them.
-        let admitted = match events.next_event().now_or_never() {
-            Some(Ok(Some(TtsEvent::Error { message, .. }))) => Err(anyhow::anyhow!(message)),
-            Some(Err(error)) => Err(error),
-            Some(_) => Err(anyhow::anyhow!("tts output arrived before text admission")),
-            None => input
-                .push_text(self.act.text.clone())
-                .and_then(|()| input.finish_input())
-                .map_err(anyhow::Error::from),
-        };
+        // A slow connection can outlive the authorization checked by the supervisor.
+        let admitted =
+            self.check_admission()
+                .and_then(|()| match events.next_event().now_or_never() {
+                    Some(Ok(Some(TtsEvent::Error { message, .. }))) => {
+                        Err(anyhow::anyhow!(message))
+                    }
+                    Some(Err(error)) => Err(error),
+                    Some(_) => Err(anyhow::anyhow!("tts output arrived before text admission")),
+                    None => input
+                        .push_text(self.act.text.clone())
+                        .and_then(|()| input.finish_input())
+                        .map_err(anyhow::Error::from),
+                });
         let result = match admitted {
             Ok(()) => {
                 drop(input);

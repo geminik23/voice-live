@@ -8,6 +8,7 @@ system_prompt: |
   Identify whether the thought is complete, whether the user asks to stop, and any corrections, intent, or slot values.
   Use only the assistant text reported as heard. If the meaning is unclear, return uncertain.
   Do not answer the task, call tools, or choose playback actions.
+  A BOOK code is a complete answer, not a new slot value or a change of party size. Do not extract its digits as business data.
 
   While the assistant is speaking (agent_is_speaking is true), label the user's speech as:
   - backchannel: only an acknowledgement that asks for nothing and adds nothing new.

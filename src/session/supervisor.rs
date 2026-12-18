@@ -35,6 +35,8 @@ use crate::session::view::SessionView;
 use crate::speech::act::{ClaimClass, Interruptibility, SpeechAct};
 use crate::speech::claim_gate::ClaimGate;
 use crate::speech::ledger::{AudibleLedger, Heard, recent_assistant_text, render_heard_turn};
+use crate::speech::policy::{ReplyEvidence, ReplySource, RetainedEvidence, SessionPolicy};
+use crate::speech::render::{InvocationProof, RenderedReply};
 use crate::transcript::{TranscriptReconciler, TurnAssemblyBuffer};
 use crate::tts::StreamingTts;
 
@@ -193,6 +195,8 @@ pub struct VoiceSession {
     pub cue_extractor: CueExtractor,
     pub text_analyzer: Arc<dyn crate::semantics::text::TextAnalyzer>,
     pub speech_renderer: Arc<dyn crate::speech::render::SpeechRenderer>,
+    session_policy: Option<Arc<dyn SessionPolicy>>,
+    retained: Option<RetainedEvidence>,
     invocation_proofs: HashMap<TaskId, Vec<crate::speech::render::InvocationProof>>,
     proof_conflicts: HashSet<TaskId>,
     speech_questions: HashMap<SpeechId, crate::interaction::ExpectedAnswerType>,
@@ -314,6 +318,7 @@ pub struct VoiceSessionBuilder {
     pub shutdown: CancellationToken,
     text_analyzer: Option<Arc<dyn crate::semantics::text::TextAnalyzer>>,
     speech_renderer: Option<Arc<dyn crate::speech::render::SpeechRenderer>>,
+    session_policy: Option<Arc<dyn SessionPolicy>>,
     semantic_slot_override: bool,
 }
 
@@ -343,6 +348,7 @@ impl VoiceSessionBuilder {
             shutdown: CancellationToken::new(),
             text_analyzer: None,
             speech_renderer: None,
+            session_policy: None,
             semantic_slot_override: false,
         }
     }
@@ -360,6 +366,12 @@ impl VoiceSessionBuilder {
         renderer: Arc<dyn crate::speech::render::SpeechRenderer>,
     ) -> Self {
         self.speech_renderer = Some(renderer);
+        self
+    }
+
+    /// Install the host policy for this session. Direct callers must also guard their own tools.
+    pub fn with_session_policy(mut self, policy: Arc<dyn SessionPolicy>) -> Self {
+        self.session_policy = Some(policy);
         self
     }
 
@@ -504,6 +516,8 @@ impl VoiceSessionBuilder {
             policy,
             text_analyzer,
             speech_renderer,
+            session_policy: self.session_policy,
+            retained: None,
             invocation_proofs: HashMap::new(),
             proof_conflicts: HashSet::new(),
             speech_questions: HashMap::new(),
@@ -712,6 +726,20 @@ impl VoiceSession {
             return Ok(());
         }
 
+        if let Some(policy) = &self.session_policy {
+            match &event {
+                VoiceEvent::AsrUtteranceFinal {
+                    source: AsrSource::Injection,
+                    transcript,
+                    ..
+                } => policy.input(Some(transcript)),
+                VoiceEvent::LocalSpeechStarted { .. }
+                | VoiceEvent::AsrPartial { .. }
+                | VoiceEvent::AsrUtteranceFinal { .. }
+                | VoiceEvent::AsrStreamReset { .. } => policy.input(None),
+                _ => {}
+            }
+        }
         if self.should_apply_projection(&event) {
             self.state.apply(&event);
         }
@@ -2729,6 +2757,10 @@ impl VoiceSession {
     }
 
     fn invalidate_tasks_for_slots(&mut self, changed_slots: &[SlotName]) {
+        if let Some(policy) = &self.session_policy {
+            policy.invalidate();
+            self.retained = None;
+        }
         let task_ids: Vec<TaskId> = self
             .active_tasks
             .iter()
@@ -2938,6 +2970,9 @@ impl VoiceSession {
             dependencies,
         };
 
+        if let Some(policy) = &self.session_policy {
+            policy.begin(&request, &self.state.semantic_frame);
+        }
         let agent = Arc::clone(&self.task_agent);
         let event_tx = self.event_tx.clone();
         let meta_factory = Arc::clone(&self.meta_factory);
@@ -3045,6 +3080,10 @@ impl VoiceSession {
             return Ok(());
         }
 
+        // A new main invocation supersedes this single-result cache even if it later fails.
+        if self.state.active_task_id == Some(task_id) {
+            self.retained = None;
+        }
         self.state.task = crate::interaction::TaskState::ExecutingTool;
 
         let evidence_id = format!("tool_started:{task_id}:{tool}");
@@ -3158,8 +3197,103 @@ impl VoiceSession {
             .retain(|act| !act.evidence.iter().any(|e| e.id.starts_with(&started)));
     }
 
+    fn review_reply(
+        &mut self,
+        task_id: TaskId,
+        proposal: &str,
+        proofs: &[InvocationProof],
+    ) -> Result<(RenderedReply, Option<u64>)> {
+        let now = self.monotonic_us();
+        let prior = self
+            .retained
+            .as_ref()
+            .filter(|record| now < record.expires_at_us);
+        let (reply, source, mut deadline) = if let Some(policy) = &self.session_policy {
+            anyhow::ensure!(
+                proposal.len() <= 16_384 && policy.current(task_id),
+                "stale or oversized proposal"
+            );
+            let checked = policy.review(ReplyEvidence {
+                task_id,
+                proposal,
+                current: proofs,
+                previous: prior,
+                frame: &self.state.semantic_frame,
+                renderer: self.speech_renderer.as_ref(),
+            })?;
+            anyhow::ensure!(checked.expires_at_us > now, "expired reply");
+            (checked.reply, checked.source, Some(checked.expires_at_us))
+        } else {
+            (
+                self.speech_renderer.render(proposal, proofs)?,
+                ReplySource::Current,
+                None,
+            )
+        };
+        anyhow::ensure!(
+            !reply.text.trim().is_empty()
+                && reply.text.len() <= 16_384
+                && reply.class != ClaimClass::Process,
+            "invalid reply"
+        );
+        let selected =
+            match &source {
+                ReplySource::Previous => {
+                    let record = prior.ok_or_else(|| anyhow::anyhow!("no retained record"))?;
+                    anyhow::ensure!(
+                        proofs.is_empty() && reply.records.len() == 1,
+                        "ambiguous previous result"
+                    );
+                    deadline = deadline.map(|d| d.min(record.expires_at_us));
+                    std::slice::from_ref(&record.proof)
+                }
+                ReplySource::CommittedSlot(name) => {
+                    anyhow::ensure!(
+                        proofs.is_empty()
+                            && reply.records.is_empty()
+                            && reply.class == ClaimClass::Factual
+                            && self.state.semantic_frame.slots.get(name).is_some_and(
+                                |slot| matches!(
+                                    slot.status,
+                                    crate::semantics::SemanticValueStatus::Committed
+                                )
+                            ),
+                        "missing committed slot"
+                    );
+                    return Ok((reply, deadline));
+                }
+                ReplySource::Current => proofs,
+            };
+        let factual = matches!(reply.class, ClaimClass::Factual | ClaimClass::Transactional);
+        anyhow::ensure!(
+            (!factual || !reply.records.is_empty())
+                && reply
+                    .records
+                    .iter()
+                    .all(|id| selected.iter().any(|p| p.record_id == *id && p.usable())),
+            "invalid speech evidence"
+        );
+        if source == ReplySource::Current
+            && factual
+            && let Some(expiry) = deadline
+            && let [id] = reply.records.as_slice()
+            && let Some(record) = proofs.iter().find(|p| p.record_id == *id)
+        {
+            let task = self
+                .active_tasks
+                .get(&task_id)
+                .ok_or_else(|| anyhow::anyhow!("missing execution"))?;
+            self.retained = Some(RetainedEvidence {
+                task_id,
+                thought_epoch: task.thought_epoch,
+                proof: record.clone(),
+                expires_at_us: expiry,
+            });
+        }
+        Ok((reply, deadline))
+    }
+
     async fn on_strict_final(&mut self, task_id: TaskId, original: String) -> Result<()> {
-        use crate::speech::render::RenderedReply;
         self.retire_task_progress(task_id);
         let proofs = self.invocation_proofs.remove(&task_id).unwrap_or_default();
         let conflict = self.proof_conflicts.remove(&task_id);
@@ -3169,78 +3303,69 @@ impl VoiceSession {
             // The reply may still say the write succeeded, in any language; nothing in the turn can check it, so none of it is spoken.
             Err(anyhow::anyhow!("unconfirmed write in this turn"))
         } else {
-            self.speech_renderer.render(&original, &proofs)
+            self.review_reply(task_id, &original, &proofs)
         };
         self.active_tasks.remove(&task_id);
         let mut spoken = Vec::new();
-        let mut rejected = false;
-        if let Ok(RenderedReply {
-            text,
-            class,
-            question,
-            records,
-        }) = rendered
+        let rejected = rendered.is_err();
+        if let Ok((
+            RenderedReply {
+                text,
+                class,
+                question,
+                ..
+            },
+            expires_at_monotonic_us,
+        )) = rendered
         {
-            let valid_records = records
-                .iter()
-                .all(|id| proofs.iter().any(|p| p.record_id == *id && p.usable()));
-            let requires_records = matches!(class, ClaimClass::Transactional | ClaimClass::Factual);
-            if valid_records
-                && (!requires_records || !records.is_empty())
-                && !text.trim().is_empty()
-                && text.len() <= 16_384
-                && class != ClaimClass::Process
-            {
-                let clauses = split_clauses(&text);
-                let count = clauses.len();
-                self.turn_speech.insert(
-                    task_id,
-                    TurnSpeech {
-                        final_text: original.clone(),
-                        clauses: Vec::new(),
+            let clauses = split_clauses(&text);
+            let count = clauses.len();
+            self.turn_speech.insert(
+                task_id,
+                TurnSpeech {
+                    final_text: original.clone(),
+                    clauses: Vec::new(),
+                },
+            );
+            for (index, clause) in clauses.into_iter().enumerate() {
+                let id = SpeechId::new();
+                let evidence_id = format!("authorized:{id}");
+                self.state.evidence.insert(
+                    evidence_id.clone(),
+                    crate::session::view::SessionEvidence::AuthorizedSpeech {
+                        task_id,
+                        speech_id: id,
+                        speech_epoch: self.state.epochs.speech,
+                        text: clause.clone(),
+                        class,
                     },
                 );
-                for (index, clause) in clauses.into_iter().enumerate() {
-                    let id = SpeechId::new();
-                    let evidence_id = format!("authorized:{id}");
-                    self.state.evidence.insert(
-                        evidence_id.clone(),
-                        crate::session::view::SessionEvidence::AuthorizedSpeech {
-                            task_id,
-                            speech_id: id,
-                            speech_epoch: self.state.epochs.speech,
-                            text: clause.clone(),
-                            class,
-                        },
-                    );
-                    let act = SpeechAct {
-                        id,
-                        speech_epoch: self.state.epochs.speech,
-                        class,
-                        text: clause.clone(),
-                        priority: crate::speech::act::PRIORITY_FINAL,
-                        interruptibility: Interruptibility::AfterClause,
-                        evidence: vec![crate::speech::EvidenceRef::new(
-                            evidence_id,
-                            crate::speech::EvidenceKind::AuthorizedSpeech,
-                        )],
-                        expires_at_monotonic_us: None,
-                    };
-                    if index + 1 == count
-                        && let Some(question) = question
-                    {
-                        self.speech_questions.insert(id, question);
-                    }
-                    if self.authorize_and_enqueue(act, Some(task_id)).await? {
-                        self.audible_ledger.hold(id);
-                        spoken.push((id, clause));
-                    }
+                let act = SpeechAct {
+                    id,
+                    speech_epoch: self.state.epochs.speech,
+                    class,
+                    text: clause.clone(),
+                    priority: crate::speech::act::PRIORITY_FINAL,
+                    interruptibility: Interruptibility::AfterClause,
+                    evidence: vec![crate::speech::EvidenceRef::new(
+                        evidence_id,
+                        crate::speech::EvidenceKind::AuthorizedSpeech,
+                    )],
+                    expires_at_monotonic_us,
+                };
+                if index + 1 == count
+                    && let Some(question) = question
+                {
+                    self.speech_questions.insert(id, question);
                 }
-            } else {
-                rejected = true;
+                if self.authorize_and_enqueue(act, Some(task_id)).await? {
+                    self.audible_ledger.hold(id);
+                    spoken.push((id, clause));
+                } else if self.session_policy.is_some() {
+                    // Keep the missing clause in settlement so a partial question cannot grant permission.
+                    spoken.push((id, clause));
+                }
             }
-        } else {
-            rejected = true;
         }
         self.turn_speech.insert(
             task_id,
@@ -3422,6 +3547,11 @@ impl VoiceSession {
     ) -> Result<bool> {
         let now_us = self.monotonic_us();
 
+        if let (Some(policy), Some(task)) = (&self.session_policy, owner)
+            && !policy.current(task)
+        {
+            return Ok(false);
+        }
         if let Err(rejection) = self.claim_gate.authorize(&act, &self.state, now_us) {
             self.metrics.inc("voice_claim_rejected_total");
             tracing::debug!(?rejection, "claim gate rejected speech");
@@ -3507,6 +3637,14 @@ impl VoiceSession {
         }
 
         while let Some(act) = self.pending_speech.pop_front() {
+            if let (Some(policy), Some(owner)) = (&self.session_policy, self.act_owner.get(&act.id))
+                && !policy.current(*owner)
+            {
+                self.act_owner.remove(&act.id);
+                self.speech_questions.remove(&act.id);
+                self.metrics.inc("voice_claim_rejected_total");
+                continue;
+            }
             if self
                 .claim_gate
                 .authorize(&act, &self.state, self.monotonic_us())
@@ -3545,7 +3683,11 @@ impl VoiceSession {
             // so an abort can never miss the window while the act sits in
             // the queue.
             let cancellation = CancellationToken::new();
-            self.tts_registry.insert(act.id, cancellation.clone());
+            let admission = self.speech_records[&act.id]
+                .owner
+                .zip(self.session_policy.clone());
+            self.tts_registry
+                .register(act.id, cancellation.clone(), admission);
             let act_id = act.id;
 
             if self.speech_tx.try_send((act, cancellation)).is_err() {
@@ -4200,6 +4342,11 @@ impl VoiceSession {
     // agent can replace the reply with what was heard, or drop the turn.
 
     fn resolve_turn(&mut self, task_id: TaskId, resolution: TurnResolution) {
+        if matches!(resolution, TurnResolution::Discard)
+            && let Some(policy) = &self.session_policy
+        {
+            policy.settled(task_id, false);
+        }
         self.invocation_proofs.remove(&task_id);
         self.proof_conflicts.remove(&task_id);
         self.state.evidence.retain(|_, evidence| !matches!(evidence, crate::session::view::SessionEvidence::AuthorizedSpeech { task_id: owner, .. } if *owner == task_id));
@@ -4240,6 +4387,14 @@ impl VoiceSession {
 
     /// Resolves a reply with what was heard and releases its held clauses.
     fn resolve_heard_turn(&mut self, task_id: TaskId, turn: TurnSpeech) {
+        if let Some(policy) = &self.session_policy {
+            let full = !turn.clauses.is_empty()
+                && turn
+                    .clauses
+                    .iter()
+                    .all(|(id, _)| self.audible_ledger.heard_so_far(*id) == Some(Heard::Full));
+            policy.settled(task_id, full);
+        }
         let heard = self.heard_rendering(&turn);
         for (id, _) in &turn.clauses {
             self.audible_ledger.release(*id);
@@ -4513,6 +4668,9 @@ impl VoiceSession {
     // Session shutdown.
 
     async fn shutdown_active_work(&mut self) {
+        if let Some(policy) = &self.session_policy {
+            policy.invalidate();
+        }
         // Main turns resolve exactly once: a running turn discards here, and
         // a reply that already received its Final resolves with the
         // confirmed ledger outcome below.
