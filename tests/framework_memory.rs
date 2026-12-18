@@ -7,6 +7,9 @@
 
 #![cfg(feature = "framework")]
 
+#[path = "framework_memory/continuity.rs"]
+mod continuity;
+
 use std::sync::Arc;
 use std::time::Duration;
 

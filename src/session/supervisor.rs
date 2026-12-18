@@ -4688,6 +4688,8 @@ fn render_turn_context(
 mod tests {
     use super::*;
 
+    mod continuity;
+
     struct TestSemanticBrain {
         results: parking_lot::Mutex<VecDeque<SemanticAssessment>>,
         snapshots: parking_lot::Mutex<Vec<InteractionSnapshot>>,

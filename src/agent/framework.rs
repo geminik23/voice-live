@@ -801,6 +801,10 @@ impl crate::session::deep_worker::DeepWorker for RuntimeDeepWorker {
 }
 
 #[cfg(test)]
+#[path = "settlement_tests.rs"]
+mod settlement_tests;
+
+#[cfg(test)]
 mod slot_response_tests {
     use super::*;
 
