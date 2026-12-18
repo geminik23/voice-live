@@ -167,7 +167,7 @@ That 2026-10-18 run verifies the limited English provider flow, not the Korean c
 
 **The supported targets are native Linux, Windows, and macOS runtimes.** Changing development hosts does not remove support for other operating systems or make WSL/Docker a substitute for native execution. Validate both the default `framework` feature and the `--no-default-features` core.
 
-All four commands must pass in a native environment before basic Rust validation for that environment is complete. `.github/workflows/ci.yml` configures separate `ubuntu-latest`, `windows-latest`, and `macos-latest` jobs on `push` and `pull_request`.
+All four commands must pass in a native environment before basic Rust validation for that environment is complete. `.github/workflows/ci.yml` runs separate `ubuntu-latest`, `windows-latest`, and `macos-latest` jobs only on manual dispatch. Pushes, pull requests, and merges do not trigger CI. Before publishing, run `gh workflow run ci.yml --ref main` and confirm that all three jobs pass for the commit you intend to publish.
 
 ```sh
 cargo fmt --all -- --check
