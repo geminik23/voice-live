@@ -102,8 +102,25 @@ pub async fn run_task_turn(
         }
     };
 
-    let mut stream = stream;
+    forward_stream(
+        stream,
+        task_id,
+        thought_epoch,
+        cancellation,
+        event_tx,
+        meta_factory,
+    )
+    .await;
+}
 
+pub(super) async fn forward_stream(
+    mut stream: Box<dyn crate::agent::AgentTurnStream>,
+    task_id: TaskId,
+    thought_epoch: u64,
+    cancellation: CancellationToken,
+    event_tx: tokio::sync::mpsc::Sender<VoiceEvent>,
+    meta_factory: Arc<dyn MetaFactory>,
+) {
     let _ = event_tx
         .send(VoiceEvent::AgentStarted {
             meta: meta_factory.new_meta(),

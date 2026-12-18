@@ -1,6 +1,7 @@
 //! Fault injection at the adapter boundary. The real forwarder drops its stream and signals in one task.
 
 use super::*;
+use crate::session::work::WorkAgent;
 use ai_agents_llm::mock::MockLLMProvider;
 use tokio::time::{Instant, timeout};
 
@@ -31,12 +32,53 @@ async fn pending() -> (AiAgentsCognitiveAgent, TaskId, watch::Sender<bool>) {
     turn.pending.lock().insert(
         id,
         PendingTurn {
+            initial_state: None,
             gate,
             savepoint,
             finished,
         },
     );
     (agent, id, tx)
+}
+
+#[tokio::test(start_paused = true)]
+async fn checked_settlement_blocks_missing_final_timeout_and_bad_savepoint() {
+    for failure in ["missing", "timeout", "restore", "closed"] {
+        let (agent, id, tx) = pending().await;
+        let memory = agent.turn_memory.as_ref().unwrap();
+        agent
+            .managed
+            .store(true, std::sync::atomic::Ordering::Release);
+        if failure == "restore" {
+            memory.pending.lock().get_mut(&id).unwrap().savepoint = MemorySnapshot::new(vec![
+                ChatMessage::assistant(
+                    r#"{"_ai_agents_native_tool_call":true,"id":"","tool":"lookup","arguments":{}}"#,
+                ),
+            ]);
+        }
+        if failure == "closed" {
+            drop(tx);
+        } else if failure != "timeout" {
+            tx.send(true).unwrap();
+        }
+        let result = agent
+            .settle_execution(
+                id,
+                match failure {
+                    "missing" => Some("wrong"),
+                    "restore" => None,
+                    _ => Some("unplayed"),
+                },
+            )
+            .await;
+        assert_eq!(result.is_ok(), failure == "closed");
+        assert_eq!(
+            agent.isolated.load(std::sync::atomic::Ordering::Acquire),
+            failure != "closed"
+        );
+        assert!(memory.pending.lock().is_empty());
+        assert!(agent.settle_execution(id, None).await.is_err());
+    }
 }
 
 #[tokio::test(start_paused = true)]

@@ -187,11 +187,18 @@ When a state transition regenerates a reply, ai-agents (as tested with 1.0.11) *
 |---|---|---|
 | Conversation | Each committed transcript has its own `TurnId`. A semantic proposal may both stop speech and revise the request. | The immediate stop targets the observed speech, not the transcript. A revised Final from the same utterance can still commit once. |
 | Logical work | A `WorkVersion` identifies the request and its condition revision. The host normalizes lookup and approval conditions separately, including absent values. | One effective lookup change replaces the attempt once. An unrelated question can change focus and revoke approval without cancelling the lookup. |
+| Execution | Each role has its own admission gate. An event must match the live task, original thought epoch, role owner and applicable work version before projection. | Transfer the reviewed result before resolving the registered execution once. Cancellation before registration needs no settlement. Cancellation does not reverse a write. |
 | Delivery | The original observation retains its owner, epoch and deadline. Each attempt gets fresh clause bindings and speech IDs. | Require full playback of all necessary clauses to open a work question. Only confirmed playback contributes to heard context. A late ACK cannot settle a successor. |
 
 An independent request while busy prompts a priority check rather than replacing the work. A correction candidate holds related output and revokes permission for a new write even after local VAD ends. A withdrawn candidate can release a valid result; silence or interpretation failure alone cannot confirm a correction. An explicit silence preference suppresses delivery until resumed. Stopping a spoken explanation, cancelling pending work, and asking to reverse an existing transaction are separate actions. The last requires a new authorized host operation, not a rollback.
 
 Only an answer to a current, unexpired, fully delivered question can make a write eligible. The host still authorizes the exact effect and supplies an operation key. After dispatch the effect is unknown until the host confirms or rejects it. `WorkPolicy::reconcile` consults the original key, independently of the live attempt; it never promotes a stale receipt to a new result. No automatic retries or durable backend recovery are provided.
+
+### Checked execution memory
+
+A role worker owns its stream through teardown and waits for the supervisor's resolution, not for playback. The next request on that role waits for verified settlement, not the legacy grace fallback. The framework adapter checks the exact Final and user boundary. It replaces an unambiguous Final with the undelivered marker; if earlier assistant messages in that exchange could be drafts, it restores the entire message savepoint rather than deleting guessed messages or splitting tool pairs. It retains successful workflow state. A cancelled execution with a changed state, missing Final, teardown timeout or failed edit isolates the role instead of admitting a successor into uncertain memory. Shutdown bounds the wait and counts aborted settlements as isolated.
+
+The session, not the role's generated memory, supplies a bounded `session_data` section of `TurnContext.brief`: recent committed inputs, confirmed hearing, work identity, source key, host-verified facts and delivery status. The user message remains the exact committed transcript. This is not arbitrary workflow reconstruction. The host must maintain any durable facts or operation keys, and the session must not treat the execution marker as playback history.
 
 ## Claim Gate
 

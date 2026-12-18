@@ -5,6 +5,10 @@ use crate::speech::policy::ReviewedReply;
 use serde_json::Value;
 use uuid::Uuid;
 
+#[cfg(feature = "framework")]
+#[path = "managed_framework.rs"]
+mod framework;
+
 #[async_trait::async_trait]
 impl WorkAgent for Scripts {
     fn check_binding(&self, _: Role, _: &Arc<WorkPolicy>) -> Result<()> {
@@ -12,6 +16,10 @@ impl WorkAgent for Scripts {
     }
     async fn settle_execution(&self, id: TaskId, original: Option<&str>) -> Result<()> {
         self.resolve_turn(id, TurnResolution::Discard);
+        if original == Some("stalled") {
+            std::future::pending::<()>().await;
+        }
+        anyhow::ensure!(original != Some("fault"), "injected restore failure");
         Ok(())
     }
 }
@@ -163,6 +171,15 @@ impl Rig {
             metrics.counter("voice_execution_registered_total"),
             expected
         );
+        assert_eq!(
+            metrics.counter("voice_execution_resolution_total"),
+            expected
+        );
+        assert_eq!(
+            metrics.counter("voice_execution_settled_total")
+                + metrics.counter("voice_execution_isolated_total"),
+            expected
+        );
         assert!(self.t.session.active_tasks.is_empty());
         assert!(self.t.session.turn_speech.is_empty());
     }
@@ -268,6 +285,38 @@ async fn wrong_epoch_stale_stop_and_expired_result_cannot_affect_current_deliver
     r.t.session.apply_semantic_stop(&key).await.unwrap();
     assert_eq!(r.t.session.state.active_speech_id, Some(speech));
     r.close(1).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn protected_speech_defers_only_one_execution_and_shutdown_before_registration_settles_none()
+{
+    let mut r = Rig::new(false, false);
+    let speech = track(&mut r.t.session, true, None);
+    r.t.session
+        .on_tts_audio_done(speech, r.t.session.state.epochs.speech)
+        .await
+        .unwrap();
+    r.propose(WorkAction::Conversation, SpeechPreference::Unchanged);
+    r.t.session
+        .commit_managed(
+            TurnId::new(),
+            "next".into(),
+            Revision(1),
+            Decision {
+                action: WorkAction::Conversation,
+                speech: SpeechPreference::Unchanged,
+            },
+            SemanticFrame::default(),
+        )
+        .await
+        .unwrap();
+    assert!(r.t.session.active_tasks.is_empty());
+    r.chat.next.lock().push_back(FakeAgent::finalizing("later"));
+    r.t.ack(speech).await;
+    assert_eq!(r.t.session.active_tasks.len(), 1);
+    r.t.ack(speech).await;
+    assert_eq!(r.t.session.active_tasks.len(), 1);
+    r.close(0).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -425,6 +474,36 @@ async fn silence_retains_a_result_without_replaying_it_until_requested() {
     r.t.delivered(id, RESULT).await;
     assert_eq!(r.t.scripts.started.lock().len(), 1);
     r.close(2).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_during_settlement_quarantines_a_stalled_owner() {
+    let mut r = Rig::new(false, false);
+    let id = r.chat(WorkAction::Conversation, "hello", "stalled").await;
+    r.t.playing(Some(id), "stalled").await;
+    let metrics = r.t.session.metrics.clone();
+    timeout(Duration::from_secs(6), r.close(1)).await.unwrap();
+    assert_eq!(metrics.counter("voice_execution_isolated_total"), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn poisoned_role_does_not_admit_the_next_execution() {
+    let mut r = Rig::new(false, false);
+    let id = r.chat(WorkAction::Conversation, "hello", "fault").await;
+    r.t.delivered(id, "fault").await;
+    r.act(WorkAction::Conversation).await;
+    assert!(matches!(
+        r.t.receive().await,
+        VoiceEvent::AgentFailed { .. }
+    ));
+    assert_eq!(r.chat.started.lock().len(), 1);
+    assert_eq!(
+        r.t.session
+            .metrics
+            .counter("voice_execution_isolated_total"),
+        1
+    );
+    r.close(1).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -649,6 +728,24 @@ async fn stop_does_not_seal_a_partial_or_cancel_a_silent_lookup() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn interrupted_repeat_does_not_erase_confirmed_delivery() {
+    let mut r = Rig::new(false, false);
+    let first = r.t.first().await;
+    r.t.returned(&first).await;
+    r.t.delivered(first.task_id, RESULT).await;
+    let repeat = r
+        .chat(WorkAction::Repeat(r.version()), "repeat", "repeat")
+        .await;
+    r.t.playing(Some(repeat), RESULT).await;
+    let next = r.chat(WorkAction::Conversation, "status?", "Done.").await;
+    let brief = r.chat.last_request().context.brief;
+    assert!(brief.contains(r#""result_delivered":true"#));
+    assert!(brief.contains(&first.task_id.to_string()));
+    r.t.delivered(next, "Done.").await;
+    r.close(3).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn session_origins_and_timeout_settlement_are_independent() {
     let mut a = Rig::new(false, false);
     let mut b = Rig::new(false, false);
@@ -667,4 +764,58 @@ async fn session_origins_and_timeout_settlement_are_independent() {
     );
     a.close(1).await;
     b.close(1).await;
+    let mut r = Rig::new(false, false);
+    // Isolate the worker timeout from the fixture's absolute 30-second speech deadline.
+    let timeout_ms = 2_000;
+    Arc::make_mut(&mut r.t.session.config)
+        .agents
+        .task
+        .timeout_ms = timeout_ms;
+    r.chat
+        .next
+        .lock()
+        .push_back(FakeAgent::scripted_only(vec![TimedCognitiveEvent {
+            after_ms: timeout_ms + 5000,
+            event: CognitiveEvent::Final {
+                text: "late".into(),
+            },
+        }]));
+    r.act(WorkAction::Conversation).await;
+    assert!(matches!(
+        r.t.receive().await,
+        VoiceEvent::AgentStarted { .. }
+    ));
+    advance(Duration::from_millis(timeout_ms + 1)).await;
+    assert!(matches!(
+        r.t.receive().await,
+        VoiceEvent::AgentFailed { .. }
+    ));
+    let id = r.chat(WorkAction::Conversation, "new", "Ok.").await;
+    r.t.delivered(id, "Ok.").await;
+    r.close(2).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn playback_does_not_own_execution_or_authorize_replay() {
+    let mut r = Rig::new(false, false);
+    let first = r.t.first().await;
+    r.t.returned(&first).await;
+    let old = r.t.playing(Some(first.task_id), RESULT).await;
+    assert_eq!(r.t.scripts.resolutions.lock().len(), 1);
+    let answer = r.chat(WorkAction::Conversation, FIRST, "Four.").await;
+    let new = r.t.playing(Some(answer), "Four.").await;
+    r.t.ack(old).await;
+    assert_eq!(r.t.session.state.active_speech_id, Some(new));
+    r.t.ack(new).await;
+    let id = r
+        .chat(WorkAction::Repeat(r.version()), "again", "repeat")
+        .await;
+    let repeated = r.t.delivered(id, RESULT).await;
+    assert_ne!(old, repeated);
+    assert_eq!(
+        r.t.session.retained.as_ref().unwrap().task_id,
+        first.task_id
+    );
+    assert_eq!(r.t.scripts.started.lock().len(), 1);
+    r.close(3).await;
 }

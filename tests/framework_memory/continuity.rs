@@ -12,6 +12,7 @@ use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use voice_live::VoiceEvent;
 use voice_live::session::task_runner::run_task_turn_with_timeout;
+use voice_live::session::work::WorkAgent;
 
 const LIMIT: Duration = Duration::from_secs(1);
 
@@ -374,6 +375,63 @@ async fn missing_final_leaks_the_original_on_reuse_but_not_in_a_fresh_runtime() 
     .await;
     assert!(contents(&clean.last_call().unwrap().messages, Role::Assistant).is_empty());
     fresh.resolve_turn(id, TurnResolution::Discard);
+}
+
+#[tokio::test(start_paused = true)]
+async fn checked_transition_keeps_the_workflow_and_excludes_unheard_text() {
+    let mock = mock_with(&["stale draft", "undelivered final", "next"]);
+    let memory: Arc<dyn Memory> = Arc::new(InMemoryStore::new(40));
+    let hooks = VoiceAgentHooks::new();
+    let runtime = Arc::new(
+        AgentBuilder::from_yaml(
+            r#"
+name: CheckedRouting
+system_prompt: 'Environment: {{ context.voice.brief }}'
+streaming: {enabled: true}
+states:
+  initial: intake
+  states:
+    intake:
+      prompt: Intake
+      transitions:
+        - to: ready
+          guard: {context: {route: {eq: ready}}}
+    ready:
+      prompt: Ready
+"#,
+        )
+        .unwrap()
+        .llm(Arc::new(mock.clone()))
+        .memory(memory.clone())
+        .hooks(hooks.clone() as Arc<dyn AgentHooks>)
+        .build()
+        .unwrap(),
+    );
+    runtime.set_context("route", json!("ready")).unwrap();
+    let checked = Arc::new(AiAgentsCognitiveAgent::with_turn_memory(
+        runtime.clone(),
+        hooks,
+        memory,
+    ));
+    let agent: Arc<dyn CognitiveAgent> = checked.clone();
+    let first = TaskId::new();
+    let text = reply(&agent, first, "route", "request").await;
+    assert_eq!(text, "undelivered final");
+    checked.settle_execution(first, Some(&text)).await.unwrap();
+    let next = TaskId::new();
+    assert_eq!(
+        reply(&agent, next, "continue", "confirmed prefix only").await,
+        "next"
+    );
+    assert_eq!(runtime.current_state().as_deref(), Some("ready"));
+    let call = mock.last_call().unwrap();
+    assert!(call.messages.iter().all(|m|!m.content.contains("stale draft") && !m.content.contains("undelivered final")));
+    assert!(
+        contents(&call.messages, Role::System)
+            .join(" ")
+            .contains("confirmed prefix only")
+    );
+    checked.settle_execution(next, Some("next")).await.unwrap();
 }
 
 struct Lookup(tokio::sync::Barrier);
