@@ -80,6 +80,21 @@ cargo test --locked --test provider_contracts together_nemotron_korean_contract 
 
 Cartesia-specific commands follow below. Do not use a blanket `--ignored` command to check one provider: it selects unrelated paid contracts and does not arrange English TTS before English STT. On a fresh checkout the English STT fixture does not exist until the TTS contract succeeds; a stale local fixture is not the output of the current run.
 
+## Conversation continuity and execution isolation
+
+Run these from the repository root with the locked dependencies already cached. No API keys, audio devices or paid services are needed. The last two commands require the default `framework` feature.
+
+```sh
+cargo test --locked --offline --lib tests::continuity
+cargo test --locked --offline --test framework_memory continuity::
+cargo test --locked --offline --lib settlement_tests
+```
+
+- `src/session/supervisor/tests/continuity.rs` drives the single-main supervisor under paused Tokio time. It uses the real commit, task runner, speech authorization and ledger paths with synthetic semantics, per-request scripts, fake TTS and controlled playback reports. The driver advances selected events and ticks, not a live media loop. Use `-- --nocapture` to follow the synthetic session clock, turn, execution and speech IDs. The first tool start anchors the ten-second lookup, not the initial transcript. A late backend result is injected with the retired execution's original ID and epoch, not through the cancelled stream.
+- Compare the uninterrupted lookup with one or two questions. Both scripted answers can receive playback acknowledgements even though the first question cancelled the lookup. Check the original execution and each clause's confirmed text, not just the final list of words. Other cases separate stopping speech, changing a condition, withdrawing a candidate on stream reset, and a stop Partial followed by a corrected Final. The tests characterize current behavior; they do not provide background delegation or prove model comprehension.
+- `tests/framework_memory/continuity.rs` holds one mock provider inside a real SDK call while another runtime answers twice. A separate control tests serialization on one SDK instance. Withholding adapter resolution models delayed settlement, not an actual playback ACK. Inspect the next provider input as well as stored messages: reconciling the Final can leave a pre-transition draft, and restoring a memory snapshot is not a state-machine rollback. The concurrent lookup fixture reconstructs a brief from synthetic receipts; it is not a production recovery implementation.
+- `src/agent/settlement_tests.rs` injects pending turns at the adapter boundary to distinguish explicit teardown, dropped senders, silent senders, missing resolution and failed restore. Passing a timeout regression means the fallback was observed, not that the original reply was delivered or the memory is safe to reuse.
+
 ## Language-neutral policy and strict speech regressions
 
 `cargo test --test language_neutral` checks neutral analysis, explicit non-language-mode rules, long backchannels and hard-stop priority, invalid/empty-matching regex rejection, load errors for removed speech keys, syntax-valid non-English/Korean ASR wire selectors (including fake-only `zz`), and strict outcome/receipt/target checks without model-supplied call IDs. It asserts that generated reply text in any language reaches TTS with its original Final identity; that malformed replies, unknown or unconfirmed outcomes, and stale proofs are blocked before TTS; that a failed write in the turn replaces any reply, including a plain-text success claim, with the configured failure text while a failed `pure_read` lookup or a call to a tool that never ran does not; and that a neutral configuration without failure text stays silent. TTS wire tests check region/script selectors on continuation and finish. Fake-only selector acceptance is not vendor/model/voice compatibility evidence.
