@@ -180,7 +180,7 @@ When a state transition regenerates a reply, ai-agents (as tested with 1.0.11) *
 
 ## Claim Gate
 
-The reply path is Final → write check → host renderer → exact authorized clause → Claim Gate → TTS. The model writes the reply text in the session's speech language; the runtime neither supplies wording nor detects language.
+The reply path is Final → unconfirmed-write check → optional session review or host renderer → exact authorized clause → Claim Gate → TTS. The following default renderer rules apply when the host does not install a session policy. The runtime neither supplies domain wording nor detects language.
 
 A strict Final is `{"text": …, "outcome": …, "question": …}`, or plain text, which is read as `text` alone:
 
@@ -205,6 +205,16 @@ The following class table describes the gate's evidence checks for acts that car
 | Transactional | ActionCommit(success) | "예약이 완료되었습니다" |
 
 Rejected speech is recorded in the `voice_claim_rejected_total` metric and settled as undelivered. Reply text that names no outcome is admitted as phatic speech; it cannot carry a factual or transactional class without a confirmed outcome. The runtime has no phrase-based success detector for any language. Missing automatic text suppresses only the act, not hard-stop Abort, failure resolution, or queue recovery. A queued process act is retired on tool completion and when its task ends (reply, failure, or cancellation), so a progress line never plays after the reply or failure text; it also rechecks start evidence and expiry before TTS.
+
+### Session policy and execution permission
+
+`RuntimePolicies::with_session_policy` creates a fresh `SessionPolicy` with the session ID and monotonic clock before constructing the task agent. The supervisor and that agent's bound tools receive the same instance. Policies receive input activity, committed requests, authoritative slot invalidations and final settlement. Only a nonempty set of fully played clauses counts as full delivery. Playback is evidence that the client reported a question as played, not user authorization.
+
+With a policy, `BoundTool` requires a live sender, valid execution identity, bounded arguments, a matching canonical operation and explicit host permission before emitting a start and invoking the tool. The host must enforce the final arguments, expiry and deduplication atomically at the effect. The check covers bound task tools, not arbitrary SDK features, unbound tools or a custom agent's internal calls. Speculative tools remain read-only. The turn context key is not an authorization credential.
+
+`review` receives the untrusted Final, committed frame, renderer and current executor observations. `ReplySource::CommittedSlot` permits a factual restatement of a committed value, not a transaction. The host checks the meaning; the runtime checks the slot status. For a single approved factual or transactional record the supervisor can retain one observation with its original task, epoch and deadline independently of playback. The next main tool start or authoritative slot change invalidates this cache. `Previous` requires no current proofs, the exact retained record ID and a new review; it cannot extend the deadline. This is not a general work ledger or permission to replay a stale event.
+
+Each new clause receives a fresh speech ID and exact binding. Policy validity and expiry are checked at queue and synthesis admission, including after slow cache or provider opens. Policy rejection never authorizes the rejected text; a configured failure message is an independent act. The original Final remains the memory lookup identity. Session shutdown revokes outstanding policy state; neither revocation nor memory rollback reverses a completed write.
 
 ## Barge-in: two-stage reversible duck
 

@@ -52,6 +52,7 @@ impl ExecutionKey {
 /// Bridges executor records using immutable turn scope and request identity, never current-turn state.
 #[derive(Default)]
 pub struct VoiceAgentHooks {
+    policy: Option<Arc<dyn crate::speech::policy::SessionPolicy>>,
     origins: Mutex<HashMap<String, Origin>>,
     calls: Mutex<HashMap<ExecutionKey, Option<String>>>,
     /// Tool IDs wrapped by `bind_tool`; their start and completion come from these hooks, so the stream's copies of those events are duplicates.
@@ -61,6 +62,14 @@ impl VoiceAgentHooks {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
+    /// Use the same per-session policy as the supervisor for all bound main tools.
+    pub fn with_session_policy(policy: Arc<dyn crate::speech::policy::SessionPolicy>) -> Arc<Self> {
+        Arc::new(Self {
+            policy: Some(policy),
+            ..Self::default()
+        })
+    }
+
     pub(crate) fn admit(
         &self,
         task_id: TaskId,
@@ -184,8 +193,27 @@ impl Tool for BoundTool {
             };
             if !valid {
                 emit(origin, invalid_observation()).await;
+                if self.hooks.policy.is_some() {
+                    return ToolResult::error("invalid execution identity");
+                }
             }
-            if ctx.canonical_id.len() <= 256 {
+            if let Some(policy) = &self.hooks.policy {
+                // Reserve first: a full channel must not open a gap between approval and invocation.
+                let Ok(start) = origin.tx.reserve().await else {
+                    return ToolResult::error("closed execution origin");
+                };
+                if !self.hooks.origins.lock().contains_key(token)
+                    || args.to_string().len() > 16_384
+                    || ctx.canonical_id != self.inner.id()
+                    || !policy.allow_tool(origin.task_id, token, &ctx.canonical_id, &args)
+                {
+                    return ToolResult::error("host denied tool execution");
+                }
+                start.send(CognitiveEvent::ToolStarted {
+                    tool: ctx.canonical_id.clone(),
+                    args: args.clone(),
+                });
+            } else if ctx.canonical_id.len() <= 256 {
                 let args = if args.to_string().len() <= 16384 {
                     args.clone()
                 } else {
@@ -199,6 +227,8 @@ impl Tool for BoundTool {
                     })
                     .await;
             }
+        } else if self.hooks.policy.is_some() {
+            return ToolResult::error("missing execution origin");
         }
         self.inner.execute(args, ctx).await
     }

@@ -1,6 +1,7 @@
 pub mod act;
 pub mod claim_gate;
 pub mod ledger;
+pub mod policy;
 pub mod render;
 
 pub use act::{

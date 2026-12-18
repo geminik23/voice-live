@@ -34,6 +34,7 @@ use crate::provider::ProviderSessionControl;
 use crate::semantics::extractor::SlotExtractor;
 use crate::session::VoiceSessionBuilder;
 use crate::session::deep_worker::DeepWorker;
+use crate::speech::policy::SessionPolicy;
 use crate::tts::buffered::BufferedTtsAdapter;
 #[cfg(feature = "cartesia")]
 use crate::tts::cartesia::CartesiaStreamingTts;
@@ -106,6 +107,9 @@ pub struct VoiceRuntime {
     sessions: Mutex<HashMap<crate::ids::SessionId, SessionEntry>>,
 }
 
+type PolicyFactory =
+    dyn Fn(crate::ids::SessionId, crate::clock::ClockRef) -> Arc<dyn SessionPolicy> + Send + Sync;
+
 /// Host overrides are independent of provider names and applied before configured fallbacks.
 ///
 /// Build it with [`RuntimePolicies::default`] and the `with_*` methods; new policies may be added without breaking callers.
@@ -116,6 +120,7 @@ pub struct RuntimePolicies {
     pub text_analyzer: Option<Arc<dyn crate::semantics::text::TextAnalyzer>>,
     pub slot_extractor: Option<Arc<dyn Fn() -> Arc<dyn SlotExtractor> + Send + Sync>>,
     pub speech_renderer: Option<Arc<dyn crate::speech::render::SpeechRenderer>>,
+    session_policy: Option<Arc<PolicyFactory>>,
     /// Tools the framework task agent may call, bound per session through [`crate::agent::framework::VoiceAgentHooks`].
     /// The tool objects are shared by every session, so any backend state behind them is shared too.
     #[cfg(feature = "framework")]
@@ -159,6 +164,18 @@ impl RuntimePolicies {
         renderer: Arc<dyn crate::speech::render::SpeechRenderer>,
     ) -> Self {
         self.speech_renderer = Some(renderer);
+        self
+    }
+
+    /// Install a fresh host policy shared only by the session supervisor and its bound task tools.
+    pub fn with_session_policy(
+        mut self,
+        factory: impl Fn(crate::ids::SessionId, crate::clock::ClockRef) -> Arc<dyn SessionPolicy>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.session_policy = Some(Arc::new(factory));
         self
     }
 
@@ -401,10 +418,15 @@ impl VoiceRuntime {
         self: &Arc<Self>,
         client_tx: mpsc::Sender<ServerMessage>,
     ) -> anyhow::Result<GatewaySession> {
-        let brains = self.brains.create(&self.policies).await?;
         let session_id = crate::ids::SessionId::new();
         let shutdown = CancellationToken::new();
         let clock: crate::clock::ClockRef = Arc::new(TokioClock::new());
+        let policy = self
+            .policies
+            .session_policy
+            .as_ref()
+            .map(|make| make(session_id, clock.clone()));
+        let brains = self.brains.create(&self.policies, policy.clone()).await?;
         let meta_factory: Arc<dyn crate::meta::MetaFactory> =
             Arc::new(ClockMetaFactory::new(Arc::clone(&clock)));
 
@@ -463,6 +485,9 @@ impl VoiceRuntime {
             builder = builder.with_slot_extractor(factory());
         } else if !semantic_mode {
             builder = builder.with_slot_extractor(brains.slot_extractor);
+        }
+        if let Some(policy) = policy {
+            builder = builder.with_session_policy(policy);
         }
         if let Some(renderer) = &self.policies.speech_renderer {
             builder = builder.with_speech_renderer(Arc::clone(renderer));
@@ -718,9 +743,13 @@ impl BrainProvider {
         })
     }
 
-    async fn create(&self, policies: &RuntimePolicies) -> anyhow::Result<SessionBrains> {
+    async fn create(
+        &self,
+        policies: &RuntimePolicies,
+        policy: Option<Arc<dyn SessionPolicy>>,
+    ) -> anyhow::Result<SessionBrains> {
         #[cfg(not(feature = "framework"))]
-        let _ = policies;
+        let _ = (policies, policy);
         match &self.mode {
             BrainMode::Mock => Ok(SessionBrains {
                 task_agent: Arc::new(FakeAgent::finalizing(
@@ -743,7 +772,7 @@ impl BrainProvider {
                     .spec
                     .as_deref()
                     .ok_or_else(|| anyhow::anyhow!("missing task agent spec"))?;
-                build_framework_brains(&self.config, spec, policies).await
+                build_framework_brains(&self.config, spec, policies, policy).await
             }
         }
     }
@@ -795,6 +824,7 @@ async fn build_framework_brains(
     config: &Arc<VoiceRuntimeConfig>,
     task_spec: &std::path::Path,
     policies: &RuntimePolicies,
+    policy: Option<Arc<dyn SessionPolicy>>,
 ) -> anyhow::Result<SessionBrains> {
     use crate::agent::framework::{
         AiAgentsCognitiveAgent, RuntimeDeepWorker, VoiceAgentHooks, build_runtime_agent,
@@ -806,7 +836,7 @@ async fn build_framework_brains(
     // be rewritten to what the user heard, or rolled back. The same handle
     // goes to the builder and to the adapter.
     let memory = conversation_memory_for_spec(task_spec)?;
-    let hooks = VoiceAgentHooks::new();
+    let hooks = policy.map_or_else(VoiceAgentHooks::new, VoiceAgentHooks::with_session_policy);
     let runtime = build_runtime_agent_with_memory(
         task_spec,
         Arc::clone(&hooks),

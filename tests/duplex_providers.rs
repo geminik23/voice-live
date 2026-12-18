@@ -842,6 +842,63 @@ dev:
     );
 }
 
+struct SlowOpeningTts(Arc<NativeIncrementalTts>);
+
+#[async_trait]
+impl StreamingTts for SlowOpeningTts {
+    async fn synthesize(
+        &self,
+        _: TtsRequest,
+        _: CancellationToken,
+    ) -> anyhow::Result<Box<dyn TtsStream>> {
+        unreachable!()
+    }
+    async fn open_text_stream(
+        &self,
+        options: TtsSessionOptions,
+        limits: TtsInputLimits,
+        token: CancellationToken,
+    ) -> Result<TtsDuplexSession, TtsOpenError> {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        self.0.open_text_stream(options, limits, token).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn evidence_expiring_during_provider_open_never_reaches_text_input() {
+    let (native, fragments) = NativeIncrementalTts::new();
+    let (tx, rx) = mpsc::channel(1);
+    let (events, mut output) = mpsc::channel(4);
+    let clock = voice_live::clock::default_clock();
+    let mut act = SpeechAct::phatic("expired", 1, 10);
+    act.expires_at_monotonic_us = Some(clock.now_us() + 100_000);
+    tx.send((act, CancellationToken::new())).await.unwrap();
+    drop(tx);
+    run_tts_worker(
+        Arc::new(SlowOpeningTts(native.clone())),
+        rx,
+        events,
+        Arc::new(voice_live::meta::ClockMetaFactory::new(clock)),
+        CancellationToken::new(),
+        Arc::new(TtsCancellationRegistry::default()),
+        TtsWorkerSettings {
+            language: String::new(),
+            voice: String::new(),
+            max_input_bytes: 1024,
+            request_timeout: Duration::from_secs(5),
+            open_timeout: Duration::from_secs(2),
+            preferred_sample_rate_hz: Some(24_000),
+        },
+    )
+    .await;
+    assert_eq!(native.options.lock().len(), 1);
+    assert!(fragments.lock().is_empty());
+    assert!(
+        matches!(output.recv().await, Some(voice_live::VoiceEvent::TtsFailed { message, .. }) if message.contains("expired"))
+    );
+    assert!(output.recv().await.is_none());
+}
+
 struct EarlyErrorTts;
 struct EarlyErrorEvents;
 #[async_trait]

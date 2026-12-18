@@ -9,6 +9,12 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use voice_live::SessionId;
+
+#[path = "reservation_policy.rs"]
+mod policy;
+pub use policy::ReservationPolicy;
+use policy::{Booking, Permit};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RestaurantOption {
@@ -21,7 +27,7 @@ pub struct RestaurantOption {
     pub maximum_party_size: u32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReservationRecord {
     pub status: String,
     pub confirmation_id: String,
@@ -38,7 +44,8 @@ pub struct ReservationRecord {
 #[derive(Default)]
 pub struct ReservationStore {
     restaurants: Vec<RestaurantOption>,
-    reservations_by_key: HashMap<String, ReservationRecord>,
+    reservations_by_key: HashMap<(SessionId, uuid::Uuid), ReservationRecord>,
+    permits: HashMap<String, Permit>,
 }
 
 impl ReservationStore {
@@ -52,7 +59,7 @@ impl ReservationStore {
         anyhow::ensure!(!restaurants.is_empty(), "the restaurant list is empty");
         Ok(Arc::new(Mutex::new(Self {
             restaurants,
-            reservations_by_key: HashMap::new(),
+            ..Self::default()
         })))
     }
 
@@ -122,8 +129,13 @@ impl Tool for SearchAvailabilityTool {
         let Some(time) = args.get("time").and_then(Value::as_str) else {
             return ToolResult::error("time is required");
         };
-        let Some(party_size) = args.get("party_size").and_then(Value::as_u64) else {
-            return ToolResult::error("party_size is required");
+        let Some(party_size) = args
+            .get("party_size")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| *n > 0)
+        else {
+            return ToolResult::error("a positive party_size is required");
         };
         let parking_required = args
             .get("parking_required")
@@ -141,7 +153,7 @@ impl Tool for SearchAvailabilityTool {
             .filter(|restaurant| {
                 area.is_none_or(|area| restaurant.area == area)
                     && restaurant.available_times.iter().any(|slot| slot == time)
-                    && restaurant.maximum_party_size >= party_size as u32
+                    && restaurant.maximum_party_size >= party_size
                     && (!parking_required || restaurant.parking)
             })
             .cloned()
@@ -189,7 +201,7 @@ impl Tool for ReserveRestaurantTool {
     }
 
     fn description(&self) -> &str {
-        "Create one demo reservation after the user explicitly confirms every detail. Call it only when the user has given the customer name; otherwise ask for the name instead. An idempotency key is required and repeated calls return the original record."
+        "Request the exact booking reviewed by the user. Only the host can approve it and assign its operation key."
     }
 
     fn input_schema(&self) -> Value {
@@ -201,60 +213,45 @@ impl Tool for ReserveRestaurantTool {
                 "time": { "type": "string" },
                 "party_size": { "type": "integer", "minimum": 1 },
                 "customer_name": { "type": "string", "minLength": 1, "description": "The name the user gave. Never guess it or leave it empty." },
-                "window_seat_requested": { "type": "boolean", "default": false },
-                "confirmed": { "type": "boolean", "description": "True only after explicit user confirmation" },
-                "idempotency_key": { "type": "string" }
+                "window_seat_requested": { "type": "boolean", "default": false }
             },
             "required": [
                 "restaurant_id", "date", "time", "party_size",
-                "customer_name", "confirmed", "idempotency_key"
+                "customer_name"
             ]
         })
     }
 
-    async fn execute(&self, args: Value, _ctx: ToolExecutionContext) -> ToolResult {
-        if args.get("confirmed").and_then(Value::as_bool) != Some(true) {
-            return ToolResult::error("explicit user confirmation is required");
-        }
-
-        let required_string = |name: &str| {
-            args.get(name)
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_string)
-                .ok_or_else(|| format!("{name} is required"))
+    async fn execute(&self, args: Value, ctx: ToolExecutionContext) -> ToolResult {
+        let Some(sender) = ctx.actor.sender_agent_id else {
+            return ToolResult::error("missing execution identity");
         };
-
-        let restaurant_id = match required_string("restaurant_id") {
-            Ok(value) => value,
-            Err(error) => return ToolResult::error(error),
+        let Ok(booking) = serde_json::from_value::<Booking>(args) else {
+            return ToolResult::error("invalid booking");
         };
-        let date = match required_string("date") {
-            Ok(value) => value,
-            Err(error) => return ToolResult::error(error),
-        };
-        let time = match required_string("time") {
-            Ok(value) => value,
-            Err(error) => return ToolResult::error(error),
-        };
-        let customer_name = match required_string("customer_name") {
-            Ok(value) => value,
-            Err(error) => return ToolResult::error(error),
-        };
-        let idempotency_key = match required_string("idempotency_key") {
-            Ok(value) => value,
-            Err(error) => return ToolResult::error(error),
-        };
-        let Some(party_size) = args.get("party_size").and_then(Value::as_u64) else {
-            return ToolResult::error("party_size is required");
-        };
-
+        // Revocation, final argument checks and the effect share one critical section.
         let mut store = self.store.lock();
-
+        let Some(permit) = store.permits.get(&sender) else {
+            return ToolResult::error("host approval required");
+        };
+        if !permit.allows(&booking) {
+            return ToolResult::error("expired or mismatched approval");
+        }
+        let idempotency_key = permit.key;
         if let Some(existing) = store.reservations_by_key.get(&idempotency_key) {
+            if !booking.matches(existing) {
+                return ToolResult::error("operation key conflict");
+            }
             return ToolResult::ok(serde_json::to_string(existing).unwrap_or_else(|_| "{}".into()));
         }
+        let Booking {
+            restaurant_id,
+            date,
+            time,
+            party_size,
+            customer_name,
+            window_seat_requested,
+        } = booking;
 
         let Some(restaurant) = store
             .restaurants
@@ -267,7 +264,7 @@ impl Tool for ReserveRestaurantTool {
         if !restaurant.available_times.iter().any(|slot| slot == &time) {
             return ToolResult::error("the selected time is unavailable");
         }
-        if restaurant.maximum_party_size < party_size as u32 {
+        if party_size == 0 || restaurant.maximum_party_size < party_size {
             return ToolResult::error("party size exceeds restaurant capacity");
         }
 
@@ -280,12 +277,9 @@ impl Tool for ReserveRestaurantTool {
             restaurant_id,
             date,
             time,
-            party_size: party_size as u32,
+            party_size,
             customer_name,
-            window_seat_requested: args
-                .get("window_seat_requested")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
+            window_seat_requested,
         };
 
         store
@@ -301,6 +295,7 @@ impl Tool for ReserveRestaurantTool {
         metadata.side_effect_level = ToolSideEffectLevel::ExternalWrite;
         metadata.host_dependent = true;
         metadata.supports_cancellation = true;
+        // This demo enforces its own scoped permit inside execute, not the SDK's interactive approval UI.
         metadata.default_requires_approval = false;
         metadata.max_output_chars = Some(4_000);
         metadata.max_result_size_chars = Some(4_000);
@@ -318,6 +313,10 @@ pub fn task_tools(store: Arc<Mutex<ReservationStore>>) -> Vec<Arc<dyn Tool>> {
 pub fn speculative_tools(store: Arc<Mutex<ReservationStore>>) -> Vec<Arc<dyn Tool>> {
     vec![Arc::new(SearchAvailabilityTool::new(store))]
 }
+
+#[cfg(test)]
+#[path = "reservation_tests.rs"]
+mod evidence_tests;
 
 #[cfg(test)]
 mod tests {
@@ -377,7 +376,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reservation_requires_confirmation_and_is_idempotent() {
+    async fn model_confirmation_and_key_do_not_authorize_a_reservation() {
         let store = ReservationStore::demo();
         let tool = ReserveRestaurantTool::new(store);
         let args = json!({
@@ -390,18 +389,8 @@ mod tests {
             "idempotency_key": "turn-1-reservation"
         });
 
-        let first = tool.execute(args.clone(), context()).await;
-        let second = tool.execute(args, context()).await;
-
-        assert!(first.success);
-        assert_eq!(first.output, second.output);
-        let record: ReservationRecord = serde_json::from_str(&first.output).unwrap();
-        assert!(
-            record
-                .confirmation_id
-                .ends_with(&record.confirmation_suffix)
-        );
-        assert_eq!(record.confirmation_suffix.len(), 4);
+        assert!(!tool.execute(args, context()).await.success);
+        assert!(tool.store.lock().reservations_by_key.is_empty());
 
         let rejected = tool
             .execute(

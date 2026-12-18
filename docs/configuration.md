@@ -1,6 +1,6 @@
 # Configuration reference (voice-runtime.yaml)
 
-Omitted fields use library defaults; enabling a network provider or another feature can require additional settings. The library's language defaults are neutral: text rules, automatic speech resources, `asr.locale`, and `tts.language` are empty. Task-agent replies are spoken as the model writes them; outcome rules only decide whether a named business outcome may be claimed. Secrets are not stored in this file; `api_key_env` looks them up only from environment variables on the built-in provider path.
+Omitted fields use library defaults; enabling a network provider or another feature can require additional settings. The library's language defaults are neutral: text rules, automatic speech resources, `asr.locale`, and `tts.language` are empty. By default, the renderer passes through model text and checks named outcomes. A host can install a stricter per-session policy in Rust. Secrets are not stored in this file; `api_key_env` looks them up only from environment variables on the built-in provider path.
 
 ## Minimal keyless configuration
 
@@ -280,7 +280,7 @@ Host composition uses `VoiceRuntime::build_with_policies(config, optional_provid
 
 ## Strict replies and outcomes
 
-A strict Final is either plain reply text or one JSON object:
+The default `ConfiguredRenderer` accepts plain reply text or one JSON object:
 
 ```json
 {"text": "<spoken reply>", "outcome": null, "question": null}
@@ -308,7 +308,7 @@ Independently of the reply, if a tool not declared `pure_read` in `tools.effects
 
 At most 128 outcome rules are accepted, names have at most 128 bytes, operation IDs at most 256 bytes, and receipt/default mappings and bindings at most 32 entries each. Configured receipt/default values have at most 1024 serialized bytes. Finals have at most 16384 bytes. A custom `SpeechRenderer` is trusted application code responsible for its own domain validation, not an untrusted model classifier.
 
-What this does not do: a reply that names no outcome is spoken without any check of its content, so the model can still say in words that something happened when no tool ran. It is blocked only when a write failed in the same turn. Arbitrary natural-language truth is not proven.
+Without a session policy the configured renderer does not check the content of outcome-free replies. Arbitrary natural-language truth is not proven. The browser binary installs a [session policy](deployment.md#demo-booking-approval) in code, not through a YAML switch. Its additional proposal purposes (`party_size`, `confirmation`, `repeat_reserved`) are **not** `speech.outcomes` keys. The host constructs the spoken business text, so the proposal's `text` may be empty for these purposes and for `availability_checked` and `reserved`. It checks the original search or booking record using the corresponding configured outcome rule. `tools.effects` describes effects; it never grants permission to write.
 
 Migration from the earlier strict format on this branch: `speech.responses` and `speech.mock_response` are replaced by `speech.outcomes` and `speech.mock_reply`. `kind: prompt` resources are gone; the model writes those replies. `kind: tool_outcome` entries become outcome rules without `kind` and `text`. `{"response": …, "call_id": …, "arguments": …}` proposals are rejected; task specs must return the format above. Unknown keys under `speech` are rejected at load, so the old keys fail with an error.
 
@@ -387,7 +387,7 @@ system_prompt: |
   {{ context.voice.brief }}
 ```
 
-`brief` contains `transcript_revision`, `idempotency_key`, `speech_language` (the configured `tts.language`; omitted when unset), `semantic_frame`, and any speculative/deep results. You can also use `{{ context.voice.idempotency_key }}` separately.
+`brief` contains `transcript_revision`, `idempotency_key`, `speech_language` (the configured `tts.language`; omitted when unset), `semantic_frame`, and any speculative/deep results. You can also use `{{ context.voice.idempotency_key }}` separately. This is a turn-scoped value, not a stable transaction ID. The reservation host assigns its own operation key and does not accept one from the model.
 
 Who guarantees what:
 

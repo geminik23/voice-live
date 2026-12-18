@@ -107,6 +107,12 @@ Semantic supervisor tests exercise injected and final-only inputs, single-flight
 
 These checks are offline and do not rerun or supersede historical paid English results. Physical microphone/browser behavior, real model adherence to the reply format and `speech_language`, supported language combinations, and naturalness still require separate validation.
 
+### Session policy regressions
+
+Run `cargo test --locked --offline -p browser-example --lib evidence_tests` with the local dependencies cached. A real SDK agent with a small offline spec and mock model invokes the demo tools. The tests deliver synthetic playback reports, use the resulting approval code, inspect the reservation store and check the actual reconciled messages. They cover unsupported plain text and null outcomes, wrong values, an empty lookup, scope and expiry, independent approvals, response loss and replay. With failure speech disabled a rejected proposal must produce no audio. The shipped live model's routing and ability to produce allowed expressions are not verified by this setup.
+
+`cargo test --locked --offline --test language_neutral` also covers a separate shipment policy through `VoiceRuntime`, two session identities and a queued clause revoked or expired while the first awaits acknowledgement. `cargo test --locked --offline --test duplex_providers evidence_expiring` checks that a slow provider open cannot admit expired text. Default-renderer and framework controls deliberately preserve the unguarded behavior; they are not proof that arbitrary business claims are safe.
+
 ## Duplex provider regressions
 
 `cargo test --test duplex_providers` drives public provider traits and runtime injection with virtual-time test-local fakes. It covers capability dispatch, strict injected task-spec probing, provider/session isolation, actual PCM admission, fatal/transient open behavior, input saturation, typed injection during reconnect, native audio before finish, buffered finish/byte limits, standalone native convenience ownership, cache hits in the actual runtime, and Drop behavior. Output-unconsumed tests verify absolute native deadlines and buffered timeout delivery through a separate terminal slot even with a full audio queue.
