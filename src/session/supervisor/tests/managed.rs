@@ -857,3 +857,35 @@ async fn completion_during_side_answer_waits_for_its_playback() {
         r.close(2).await;
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn approval_scope_change_is_irreversible_for_old_questions_not_read_results() {
+    for text in ["Approve?", RESULT] {
+        let mut r = Rig::new(false, false);
+        let request = r.t.lookup("lookup", "time", "19", text, 10000).await;
+        let version = r.version();
+        r.t.utter("change name", decision("name", "Taylor", true))
+            .await;
+        let mut clear = decision("name", "", true);
+        clear.updates[0].operation = SlotOperation::Clear;
+        r.t.utter("remove name", clear).await;
+        assert_eq!(r.version(), version);
+        r.t.returned(&request).await;
+        if text == RESULT {
+            r.t.delivered(request.task_id, RESULT).await;
+        } else {
+            assert!(r.t.session.state.active_speech_id.is_none());
+            assert!(
+                r.t.session
+                    .managed
+                    .as_ref()
+                    .unwrap()
+                    .publish_question()
+                    .is_none()
+            );
+            assert_eq!(r.t.session.metrics.counter("voice_claim_rejected_total"), 1);
+        }
+        assert_eq!(r.t.scripts.started.lock().len(), 1);
+        r.close(1).await;
+    }
+}

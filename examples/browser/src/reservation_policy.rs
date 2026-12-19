@@ -54,7 +54,6 @@ impl Permit {
 }
 
 enum Approval {
-    Asking(String, Permit),
     Heard(String, Permit),
     Typed(String, Permit),
     Approved(Permit),
@@ -63,6 +62,8 @@ enum Approval {
 #[derive(Default)]
 struct State {
     active: Option<TaskId>,
+    // A proposed challenge is not an input credential. It belongs to the active task until settlement.
+    prompt: Option<(String, Permit)>,
     approval: Option<Approval>,
     sender: Option<String>,
     last_attempt: Option<(SessionId, Uuid)>,
@@ -294,7 +295,7 @@ impl ReservationPolicy {
                 "{name}, {date} at {time}, party of {party_size}, under {customer_name}, {seat}, to book type BOOK {code} in the text box."
             )
         };
-        state.approval = Some(Approval::Asking(
+        state.prompt = Some((
             format!("BOOK {code}"),
             Permit {
                 key: (self.session, Uuid::new_v4()),
@@ -315,10 +316,9 @@ impl Drop for ReservationPolicy {
     }
 }
 
-impl SessionPolicy for ReservationPolicy {
-    fn input(&self, injected: Option<&str>) {
-        let mut state = self.state.lock();
-        self.revoke(&mut state);
+impl ReservationPolicy {
+    fn consume_approval(&self, state: &mut State, injected: Option<&str>) {
+        self.revoke(state);
         state.approval = match state.approval.take() {
             Some(Approval::Heard(code, permit)) if injected == Some(code.as_str()) => {
                 Some(Approval::Typed(code, permit))
@@ -326,11 +326,20 @@ impl SessionPolicy for ReservationPolicy {
             _ => None,
         };
     }
+}
+
+impl SessionPolicy for ReservationPolicy {
+    fn input(&self, injected: Option<&str>) {
+        let mut state = self.state.lock();
+        state.prompt = None;
+        self.consume_approval(&mut state, injected);
+    }
 
     fn invalidate(&self) {
         let mut state = self.state.lock();
         self.revoke(&mut state);
         state.active = None;
+        state.prompt = None;
         state.approval = None;
         state.user_words.clear();
     }
@@ -339,6 +348,7 @@ impl SessionPolicy for ReservationPolicy {
         let mut state = self.state.lock();
         self.revoke(&mut state);
         state.active = Some(request.task_id);
+        state.prompt = None;
         state.user_words = request.input.chars().take(1024).collect();
         state.approval = match state.approval.take() {
             Some(Approval::Typed(code, permit))
@@ -396,10 +406,8 @@ impl SessionPolicy for ReservationPolicy {
         self.revoke(&mut state);
         state.active = None;
         state.user_words.clear();
-        state.approval = match state.approval.take() {
-            Some(Approval::Asking(code, permit))
-                if fully_played && self.clock.now_us() < permit.deadline =>
-            {
+        state.approval = match state.prompt.take() {
+            Some((code, permit)) if fully_played && self.clock.now_us() < permit.deadline => {
                 Some(Approval::Heard(code, permit))
             }
             _ => None,
@@ -538,6 +546,23 @@ impl ReservationPolicy {
                 } else {
                     let search = self.search(proof)?;
                     if let Some(booking) = proposal.booking {
+                        ensure!(
+                            evidence
+                                .frame
+                                .slot_value("customer_name")
+                                .is_none_or(|v| v.as_str() == Some(&booking.customer_name))
+                                && evidence
+                                    .frame
+                                    .slot_value("restaurant_id")
+                                    .is_none_or(|v| v.as_str() == Some(&booking.restaurant_id))
+                                && evidence
+                                    .frame
+                                    .slot_value("window_seat_requested")
+                                    .is_none_or(
+                                        |v| v.as_bool() == Some(booking.window_seat_requested)
+                                    ),
+                            "booking conflicts with current approval conditions"
+                        );
                         deadline = deadline.min(self.clock.now_us().saturating_add(60_000_000));
                         question = Some(ExpectedAnswerType::FreeText);
                         self.ask(state, booking, search, deadline)?
@@ -651,7 +676,10 @@ impl WorkHost for ReservationWorkHost {
     }
 
     fn input(&self, injected: Option<&str>) {
-        self.business.input(injected);
+        // The work supervisor owns pending delivery and invalidates a question on scope change.
+        // Input still revokes every live write permit and consumes the previous heard code.
+        let mut state = self.business.state.lock();
+        self.business.consume_approval(&mut state, injected);
     }
 
     fn begin(&self, e: Execution, request: &AgentTurnRequest, frame: &SemanticFrame) {
@@ -662,7 +690,15 @@ impl WorkHost for ReservationWorkHost {
     }
 
     fn current(&self, e: Execution) -> bool {
-        e.role == Role::Conversation || self.business.current(e.task)
+        if e.role == Role::Conversation {
+            return true;
+        }
+        let state = self.business.state.lock();
+        state.active == Some(e.task)
+            && state
+                .prompt
+                .as_ref()
+                .is_none_or(|(_, permit)| self.business.clock.now_us() < permit.deadline)
     }
 
     fn authorize(&self, e: Execution, sender: &str, tool: &str, args: &Value) -> Option<Uuid> {

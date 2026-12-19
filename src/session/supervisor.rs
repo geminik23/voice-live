@@ -3327,8 +3327,10 @@ impl VoiceSession {
         task_id: TaskId,
         proposal: &str,
         proofs: &[InvocationProof],
+        proposed_frame: Option<&SemanticFrame>,
     ) -> Result<(RenderedReply, Option<u64>)> {
         let now = self.monotonic_us();
+        let frame = proposed_frame.unwrap_or(&self.state.semantic_frame);
         let prior = self.retained.as_ref().filter(|record| {
             now < record.expires_at_us
                 && self
@@ -3346,7 +3348,7 @@ impl VoiceSession {
                 proposal,
                 current: proofs,
                 previous: prior,
-                frame: &self.state.semantic_frame,
+                frame,
                 renderer: self.speech_renderer.as_ref(),
             })?;
             anyhow::ensure!(checked.expires_at_us > now, "expired reply");
@@ -3367,34 +3369,31 @@ impl VoiceSession {
         if let Some(m) = &self.managed {
             m.validate_reply(task_id, &reply, &source)?;
         }
-        let selected =
-            match &source {
-                ReplySource::Previous => {
-                    let record = prior.ok_or_else(|| anyhow::anyhow!("no retained record"))?;
-                    anyhow::ensure!(
-                        proofs.is_empty() && reply.records.len() == 1,
-                        "ambiguous previous result"
-                    );
-                    deadline = deadline.map(|d| d.min(record.expires_at_us));
-                    std::slice::from_ref(&record.proof)
-                }
-                ReplySource::CommittedSlot(name) => {
-                    anyhow::ensure!(
-                        proofs.is_empty()
-                            && reply.records.is_empty()
-                            && reply.class == ClaimClass::Factual
-                            && self.state.semantic_frame.slots.get(name).is_some_and(
-                                |slot| matches!(
-                                    slot.status,
-                                    crate::semantics::SemanticValueStatus::Committed
-                                )
-                            ),
-                        "missing committed slot"
-                    );
-                    return Ok((reply, deadline));
-                }
-                ReplySource::Current => proofs,
-            };
+        let selected = match &source {
+            ReplySource::Previous => {
+                let record = prior.ok_or_else(|| anyhow::anyhow!("no retained record"))?;
+                anyhow::ensure!(
+                    proofs.is_empty() && reply.records.len() == 1,
+                    "ambiguous previous result"
+                );
+                deadline = deadline.map(|d| d.min(record.expires_at_us));
+                std::slice::from_ref(&record.proof)
+            }
+            ReplySource::CommittedSlot(name) => {
+                anyhow::ensure!(
+                    proofs.is_empty()
+                        && reply.records.is_empty()
+                        && reply.class == ClaimClass::Factual
+                        && frame.slots.get(name).is_some_and(|slot| matches!(
+                            slot.status,
+                            crate::semantics::SemanticValueStatus::Committed
+                        )),
+                    "missing committed slot"
+                );
+                return Ok((reply, deadline));
+            }
+            ReplySource::Current => proofs,
+        };
         let factual = matches!(reply.class, ClaimClass::Factual | ClaimClass::Transactional);
         anyhow::ensure!(
             (!factual || !reply.records.is_empty())
@@ -3434,7 +3433,7 @@ impl VoiceSession {
             // The reply may still say the write succeeded, in any language; nothing in the turn can check it, so none of it is spoken.
             Err(anyhow::anyhow!("unconfirmed write in this turn"))
         } else {
-            self.review_reply(task_id, &original, &proofs)
+            self.review_reply(task_id, &original, &proofs, None)
         };
         if let Some(m) = &mut self.managed {
             if self.state.active_task_id == Some(task_id)

@@ -43,6 +43,7 @@ impl Tool for DelayedLookup {
 
 #[derive(Default)]
 struct Trace {
+    veto_switch: bool,
     calls: Vec<Value>,
     replies: Vec<(voice_live::TaskId, String)>,
     heard: Vec<String>,
@@ -51,6 +52,12 @@ struct Trace {
 struct Observe(ReservationWorkHost, Arc<Mutex<Trace>>);
 impl WorkHost for Observe {
     fn decide(&self, i: WorkInput<'_>) -> Decision {
+        if i.assessment.intent.as_deref() == Some("switch") && self.1.lock().veto_switch {
+            return Decision {
+                action: WorkAction::Wait,
+                speech: SpeechPreference::Unchanged,
+            };
+        }
         self.0.decide(i)
     }
     fn conditions(&self, f: &SemanticFrame) -> Option<Conditions> {
@@ -744,5 +751,258 @@ async fn a_parking_question_does_not_add_a_filter_but_a_revision_does() {
         t.trace.lock().heard,
         ["Which restaurant?", "No matching places were found."]
     );
+    t.close().await;
+}
+
+fn preference(value: &str) -> Value {
+    json!({"assessment":{"state":"complete","intent":"wait"},"speech":value})
+}
+
+fn booking_script() -> Vec<Value> {
+    let booking = json!({"restaurant_id":"harbor-table","date":"2027-01-02","time":"19:00","party_size":4,"customer_name":"Taylor","window_seat_requested":false});
+    vec![
+        lookup("Downtown", "19:00"),
+        json!({"text":"","outcome":"confirmation","booking":booking}),
+        json!({"tool":"reserve_restaurant","arguments":booking}),
+        json!({"text":"","outcome":"reserved"}),
+    ]
+}
+
+async fn enter_code(t: &mut Trial, speech: &str) {
+    let question = t.play().await;
+    let prompt = t.trace.lock().heard.last().unwrap().clone();
+    let code = prompt
+        .split_once("BOOK ")
+        .unwrap()
+        .1
+        .split_whitespace()
+        .next()
+        .unwrap();
+    t.chat.set_response(json!({"assessment":{"state":"answer","intent":"answer"},"revision":1,"question":question,"speech":speech}).to_string());
+    t.say(&format!("BOOK {code}"));
+    sleep(Duration::from_secs(2)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn merge_guard_changed_approval_rejects_late_and_waiting_questions() {
+    for delay in [3000, 6500] {
+        let change = json!({"assessment":{"state":"correction","intent":"revise","updates":[{"slot":"customer_name","operation":"replace","new_value":"Jordan"}]},"revision":1});
+        let mut t = Trial::new(
+            "en",
+            vec![
+                delegate("Downtown"),
+                preference("silent"),
+                change,
+                preference("resume"),
+            ],
+            booking_script(),
+            delay,
+        )
+        .await;
+        t.say("Book Harbor Table for four under Taylor");
+        sleep(Duration::from_millis(1600)).await;
+        t.say("Wait before speaking");
+        sleep(Duration::from_secs(3)).await;
+        t.say("Change the name to Jordan");
+        sleep(Duration::from_secs(4)).await;
+        t.say("Resume");
+        sleep(Duration::from_secs(2)).await;
+        assert_eq!(t.task.call_count(), 2);
+        assert_eq!(t.trace.lock().calls.len(), 1);
+        assert!(
+            t.rx.try_recv().is_err(),
+            "obsolete question queued after delay {delay}"
+        );
+        t.close().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn merge_guard_deferred_question_is_usable_only_after_playback() {
+    let mut t = Trial::new(
+        "en",
+        vec![
+            delegate("Downtown"),
+            preference("silent"),
+            preference("resume"),
+        ],
+        booking_script(),
+        3000,
+    )
+    .await;
+    t.say("Book Harbor Table for four under Taylor");
+    sleep(Duration::from_secs(2)).await;
+    t.say("Wait before speaking");
+    sleep(Duration::from_secs(4)).await;
+    assert!(t.rx.try_recv().is_err());
+    assert_eq!(t.trace.lock().replies.len(), 1);
+    t.say("Resume");
+    enter_code(&mut t, "unchanged").await;
+    assert_eq!(t.trace.lock().calls.len(), 2);
+    t.play().await;
+    t.play().await;
+    assert!(t.trace.lock().heard[1].contains("Booked Harbor Table"));
+    t.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn merge_guard_silent_repeat_does_not_consume_unheard_receipt() {
+    let mut t = Trial::new("en", vec![delegate("Downtown")], booking_script(), 0).await;
+    t.say("Book Harbor Table for four under Taylor");
+    enter_code(&mut t, "silent").await;
+    assert_eq!(t.trace.lock().calls.len(), 2);
+    assert_eq!(t.trace.lock().replies.len(), 2);
+    t.chat.set_responses(vec![json!({"assessment":{"state":"complete","intent":"repeat"},"revision":1,"reply":{"text":"","outcome":"repeat_reserved"}}).to_string(),preference("resume").to_string()],false);
+    t.say("Repeat the result");
+    sleep(Duration::from_secs(2)).await;
+    assert!(t.rx.try_recv().is_err());
+    t.say("Resume");
+    t.play().await;
+    t.play().await;
+    assert_eq!(t.trace.lock().heard.len(), 2);
+    assert!(t.trace.lock().heard[1].contains("Booked Harbor Table"));
+    assert_eq!(t.trace.lock().calls.len(), 2);
+    assert!(t.rx.try_recv().is_err());
+    t.close().await;
+}
+
+async fn priority_trial(decisions: Vec<Value>) -> Trial {
+    let mut second = delegate("Midtown");
+    second["reply"] = json!({"text":"","outcome":"priority"});
+    let mut chat = vec![delegate("Downtown"), second];
+    chat.extend(decisions);
+    let mut t = Trial::new(
+        "en",
+        chat,
+        vec![
+            lookup("Downtown", "19:00"),
+            lookup("Midtown", "19:00"),
+            result(),
+        ],
+        10000,
+    )
+    .await;
+    t.say("Search Downtown");
+    sleep(Duration::from_secs(2)).await;
+    t.say("Also search Midtown");
+    t.play().await;
+    t
+}
+
+fn switch() -> Value {
+    json!({"assessment":{"state":"complete","intent":"switch"},"revision":1})
+}
+
+#[tokio::test(start_paused = true)]
+async fn merge_guard_invalid_choice_preserves_prompt_and_speech() {
+    let mut invalid = switch();
+    invalid["assessment"]["negated"] = json!(true);
+    invalid["speech"] = json!("silent");
+    let t = priority_trial(vec![invalid, switch()]).await;
+    t.say("Unclear");
+    sleep(Duration::from_secs(2)).await;
+    assert_eq!(t.runtime.metrics().counter("voice_claim_rejected_total"), 1);
+    t.say("Switch to Midtown");
+    sleep(Duration::from_secs(2)).await;
+    let call = t.chat.last_call().unwrap();
+    let system = &call
+        .messages
+        .iter()
+        .find(|m| matches!(m.role, ai_agents::llm::Role::System))
+        .unwrap()
+        .content;
+    assert!(system.contains(r#""speech_preference":"unchanged""#));
+    assert!(system.contains(r#""priority_request":"Also search Midtown""#));
+    assert_eq!(t.trace.lock().calls.len(), 2);
+    t.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn merge_guard_host_wait_cannot_become_a_switch() {
+    let t = priority_trial(vec![switch(), switch()]).await;
+    t.trace.lock().veto_switch = true;
+    t.say("Switch");
+    sleep(Duration::from_secs(2)).await;
+    assert_eq!(t.trace.lock().calls.len(), 1);
+    t.trace.lock().veto_switch = false;
+    t.say("Switch now");
+    sleep(Duration::from_secs(2)).await;
+    assert_eq!(t.trace.lock().calls[1], search("Midtown", "19:00"));
+    t.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn merge_guard_rejected_reply_cannot_launch_a_replacement() {
+    let invalid = json!({"assessment":{"state":"correction","intent":"revise","updates":[{"slot":"time","operation":"set","new_value":"20:00"}]},"revision":1,"reply":{"text":"Booked!"}});
+    let mut t = Trial::new(
+        "en",
+        vec![delegate("Downtown"), invalid],
+        vec![
+            lookup("Downtown", "19:00"),
+            lookup("Downtown", "20:00"),
+            result(),
+        ],
+        5000,
+    )
+    .await;
+    t.say("Search Downtown");
+    sleep(Duration::from_secs(2)).await;
+    t.say("Change time");
+    t.play().await;
+    assert_eq!(t.runtime.metrics().counter("voice_claim_rejected_total"), 1);
+    assert_eq!(t.trace.lock().calls, vec![search("Downtown", "19:00")]);
+    t.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn merge_guard_rejected_choice_then_keep_releases_original() {
+    let mut invalid = switch();
+    invalid["assessment"]["negated"] = json!(true);
+    let keep = json!({"assessment":{"state":"complete","intent":"keep"},"revision":1});
+    let mut t = priority_trial(vec![invalid, keep]).await;
+    t.task.set_response(result().to_string());
+    t.say("Not that one");
+    t.play().await;
+    t.say("Keep the first");
+    t.play().await;
+    assert_eq!(
+        t.trace.lock().heard,
+        [
+            "Which request should I handle first?",
+            "Available at 19:00: Harbor Table."
+        ]
+    );
+    assert_eq!(t.trace.lock().calls.len(), 1);
+    t.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn merge_guard_expired_deferred_challenge_is_not_spoken() {
+    let mut t = Trial::new(
+        "en",
+        vec![
+            delegate("Downtown"),
+            preference("silent"),
+            preference("resume"),
+        ],
+        booking_script(),
+        3000,
+    )
+    .await;
+    t.say("Book Harbor Table for four under Taylor");
+    sleep(Duration::from_secs(2)).await;
+    t.say("Silence");
+    sleep(Duration::from_secs(65)).await;
+    assert_eq!(t.trace.lock().replies.len(), 1);
+    t.say("Resume");
+    sleep(Duration::from_secs(2)).await;
+    assert!(t.rx.try_recv().is_err());
+    assert_eq!(
+        t.runtime
+            .metrics()
+            .counter("voice_work_delivery_invalidated_total"),
+        1
+    );
+    assert_eq!(t.trace.lock().calls.len(), 1);
     t.close().await;
 }

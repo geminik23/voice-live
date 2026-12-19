@@ -46,6 +46,7 @@ impl WorkUpdate {
     }
 }
 
+#[derive(Clone)]
 struct Input {
     turn: TurnId,
     text: String,
@@ -102,6 +103,28 @@ struct Proposal {
     revision: Option<u64>,
     question: Option<SpeechId>,
     reply: Option<Value>,
+}
+
+impl Proposal {
+    fn parse(original: &str) -> Result<Self> {
+        ensure!(original.len() <= 16_384, "oversized proposal");
+        let proposal: Self = serde_json::from_str(original)?;
+        ensure!(
+            proposal.assessment.valid() && proposal.assessment.complete != Some(false),
+            "invalid assessment"
+        );
+        Ok(proposal)
+    }
+
+    // Rejecting a side answer or priority choice does not introduce a pending correction.
+    fn unrelated_to_conditions(&self) -> bool {
+        self.assessment.updates.is_empty()
+            && self.assessment.state == UserSpeechState::Complete
+            && matches!(
+                self.assessment.intent.as_deref(),
+                Some("keep" | "switch" | "conversation" | "repeat" | "wait")
+            )
+    }
 }
 
 impl Managed {
@@ -231,19 +254,19 @@ impl VoiceSession {
         id: TaskId,
         original: String,
     ) -> Result<()> {
-        let result = self.apply_proposal(id, &original).await;
-        let reviewed = match result {
-            Ok(Some(reply)) => Some(self.review_reply(id, &reply, &[])),
-            Ok(None) => None,
-            Err(error) => {
-                self.note_failure(id);
-                Some(Err(error))
-            }
+        let proposal = Proposal::parse(&original);
+        let preserve_scope = proposal.as_ref().is_ok_and(|p| p.unrelated_to_conditions());
+        let result = match proposal {
+            Ok(p) => self.apply_proposal(id, p).await,
+            Err(error) => Err(error),
         };
         let m = self.managed.as_mut().unwrap();
-        if reviewed.as_ref().is_some_and(Result::is_ok) && m.repeat == Some(id) {
-            m.discard_pending();
-            m.accept_result(id, true);
+        if result.is_err() {
+            m.dialogue.as_mut().unwrap().active = None;
+            if !preserve_scope && m.work.version.is_some() {
+                m.work.held = true;
+            }
+            m.release_candidate();
         }
         m.finish(id, Some(original.clone()));
         self.active_tasks.remove(&id);
@@ -254,26 +277,27 @@ impl VoiceSession {
         {
             m.policy.hold(true, m.silent());
         }
-        match reviewed {
-            Some(Ok(rendered)) => {
+        match result {
+            Ok(Some(rendered)) => {
                 self.queue_reviewed(id, original, Ok(rendered)).await?;
             }
-            Some(Err(_)) => {
+            Err(_) => {
                 m.settle_delivery(id, false, self.clock.now_us());
                 self.metrics.inc("voice_claim_rejected_total");
                 self.speak_failure_text().await?;
             }
-            None => m.policy.settled(id, false),
+            Ok(None) => m.policy.settled(id, false),
         }
         self.start_next_conversation();
         Ok(())
     }
 
-    async fn apply_proposal(&mut self, id: TaskId, original: &str) -> Result<Option<String>> {
-        ensure!(original.len() <= 16_384, "oversized proposal");
-        let p: Proposal = serde_json::from_str(original)?;
+    async fn apply_proposal(
+        &mut self,
+        id: TaskId,
+        p: Proposal,
+    ) -> Result<Option<(RenderedReply, Option<u64>)>> {
         let a = p.assessment;
-        ensure!(a.valid() && a.complete != Some(false), "invalid assessment");
         let now = self.clock.now_us();
         let m = self.managed.as_mut().unwrap();
         let mut input = m
@@ -348,18 +372,15 @@ impl VoiceSession {
         } else {
             decision.speech
         };
-        if preference != SpeechPreference::Unchanged {
-            m.preference = preference;
-        }
-        let d = m.dialogue.as_mut().unwrap();
-        if matches!(intent, "switch" | "keep") {
+        let d = m.dialogue.as_ref().unwrap();
+        let selection = matches!(decision.action, KeepCurrent | SwitchToPending);
+        if selection {
             let c = d
                 .choice
-                .take()
+                .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("missing priority question"))?;
             ensure!(
-                decision.action == Wait
-                    && input.priority == Some(c.prompt)
+                input.priority == Some(c.prompt)
                     && c.heard
                     && c.deadline > now
                     && Some(c.version) == source.version
@@ -367,16 +388,18 @@ impl VoiceSession {
                     && updates.is_empty(),
                 "stale priority choice"
             );
-            if intent == "switch" {
+            if decision.action == SwitchToPending {
                 ensure!(
                     m.policy
                         .reconcile()
                         .is_none_or(|op| op.effect != Effect::Unknown),
                     "effect unresolved"
                 );
-                input = c.input;
-                updates = c.updates;
+                input = c.input.clone();
+                updates = c.updates.clone();
                 decision.action = Delegate;
+            } else {
+                decision.action = Wait;
             }
         } else if decision.action == AskPriority {
             ensure!(
@@ -385,7 +408,76 @@ impl VoiceSession {
                     && d.choice.as_ref().is_none_or(|c| c.deadline <= now),
                 "priority question required or already pending"
             );
+        }
+
+        let change = matches!(decision.action, Delegate | Revise(_));
+        ensure!(
+            change || decision.action == AskPriority || updates.is_empty(),
+            "updates require a work action"
+        );
+        let mut frame = if decision.action == Delegate {
+            SemanticFrame::default()
+        } else {
+            self.state.semantic_frame.clone()
+        };
+        if change {
+            for update in &updates {
+                frame.set_slot(update.clone());
+            }
+            frame.commit_pending();
+            ensure!(
+                frame.slots.len() <= 128 && serde_json::to_vec(&frame)?.len() <= 16_384,
+                "work frame exceeds budget"
+            );
+        }
+        let terms = m.policy.host.conditions(&frame);
+        let incomplete = change && terms.is_none();
+        let unknown = m
+            .policy
+            .reconcile()
+            .is_some_and(|op| op.effect == Effect::Unknown);
+        if let Answer(_) = decision.action {
+            ensure!(
+                !unknown && terms == m.work.conditions,
+                "answer conditions changed"
+            );
+        }
+        if incomplete || matches!(decision.action, Clarify | CancelCommitted | Repeat(_)) {
+            ensure!(
+                p.reply.is_some(),
+                "clarification or replay requires a reply"
+            );
+        } else if decision.action == Conversation {
+            ensure!(
+                p.reply.is_some() || preference == SpeechPreference::Silent || m.silent(),
+                "missing reply"
+            );
+        }
+        // These flags are scoped to this attempt and are retired even on review failure.
+        if decision.action == AskPriority {
             m.policy.mark_priority(id);
+        }
+        if matches!(decision.action, Repeat(_)) {
+            m.repeat = Some(id);
+        }
+        let review_frame = (change && !incomplete).then_some(&frame);
+        let reviewed = p
+            .reply
+            .map(|r| self.review_reply(id, &r.to_string(), &[], review_frame))
+            .transpose()?;
+
+        // Commit only after validating both the action and its optional spoken expression.
+        let m = self.managed.as_mut().unwrap();
+        if preference != SpeechPreference::Unchanged {
+            m.preference = preference;
+        }
+        if incomplete {
+            m.work.held = m.work.version.is_some();
+            m.release_candidate();
+            return Ok(reviewed);
+        }
+        let d = m.dialogue.as_mut().unwrap();
+        if decision.action == AskPriority {
             d.choice = Some(Choice {
                 input,
                 updates,
@@ -396,64 +488,28 @@ impl VoiceSession {
             });
             m.work.suspended = m.work.question.take().or(m.work.suspended);
             m.release_candidate();
-            return Ok(p.reply.map(|r| r.to_string()));
-        } else if !matches!(decision.action, Conversation | Wait) {
+            return Ok(reviewed);
+        }
+        if selection || !matches!(decision.action, Conversation | Wait) {
             d.choice = None;
         }
-
-        if matches!(
-            decision.action,
-            Conversation | Clarify | Repeat(_) | CancelCommitted
-        ) {
-            ensure!(
-                p.reply.is_some() || preference == SpeechPreference::Silent || m.silent(),
-                "missing reply"
-            );
-        }
-        if matches!(decision.action, Delegate | Revise(_)) {
-            // Stage replacements before modifying the old request. Missing fields must not retire valid work.
-            let mut staged = if decision.action == Delegate {
-                SemanticFrame::default()
-            } else {
-                self.state.semantic_frame.clone()
-            };
-            for update in &updates {
-                staged.set_slot(update.clone());
-            }
-            staged.commit_pending();
-            ensure!(
-                staged.slots.len() <= 128 && serde_json::to_vec(&staged)?.len() <= 16_384,
-                "work frame exceeds budget"
-            );
-            if m.policy.host.conditions(&staged).is_none() {
-                ensure!(p.reply.is_some(), "incomplete request needs clarification");
-                m.work.held = m.work.version.is_some();
-                m.release_candidate();
-                return Ok(p.reply.map(|r| r.to_string()));
-            }
+        if change {
             if decision.action == Delegate {
                 self.state.semantic_frame = SemanticFrame::default();
             }
             self.apply_slot_updates(updates, None).await?;
             self.state.semantic_frame.commit_pending();
-        } else {
-            ensure!(updates.is_empty(), "updates require a work action");
         }
-        let frame = self.state.semantic_frame.clone();
         let m = self.managed.as_mut().unwrap();
-        let terms = m.policy.host.conditions(&frame);
-        let unknown = m
-            .policy
-            .reconcile()
-            .is_some_and(|op| op.effect == Effect::Unknown);
         let next = m.work.transition(decision.action, terms, now, unknown);
-        if matches!(next.action, Clarify) && p.reply.is_none() {
-            anyhow::bail!("clarification required");
-        }
-        if matches!(next.action, Repeat(_)) {
-            m.repeat = Some(id);
-        }
         m.release_candidate();
+        if matches!(next.action, Repeat(_)) {
+            // An undelivered original already owns the next eligible attempt, including during silence.
+            if m.pending_result.is_some() {
+                return Ok(None);
+            }
+            m.accept_result(id, true);
+        }
         if let Some(retired) = next.retire {
             self.retire_execution(retired);
         }
@@ -472,6 +528,6 @@ impl VoiceSession {
             self.state.active_task_id = None;
             self.state.task = TaskState::Cancelled;
         }
-        Ok(p.reply.map(|r| r.to_string()))
+        Ok(reviewed)
     }
 }

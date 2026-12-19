@@ -151,6 +151,8 @@ Use `VoiceRuntime::build_with_policies(config, providers, RuntimePolicies)` to s
 
 The browser binary selects `ReservationWorkHost` for `voice-runtime.conversation.yaml`. The example keeps the existing exact typed code requirement and uses a constrained vocabulary for general speech. Side answers use verified committed details, not booking authority. These configurations use mock audio but can send transcripts, recent inputs, heard text, committed slots and verified business context to OpenAI using `OPENAI_API_KEY`, incurring charges. They are experimental, not a verified live dialogue setup. Use synthetic data and the [offline test](testing.md#configured-role-integration) instead for a credential-free exercise.
 
+In the configured browser demo, a prepared `BOOK` prompt belongs to the active task and is not a usable code yet. Resuming speech may release that prompt within its original deadline. It must play in full before the next exact typed code is eligible. Changing the approval scope, interrupting the question or letting it expire prevents approval. Delayed delivery does not extend the deadline. An invalidated question needs a fresh confirmation; the runtime does not automatically reissue it.
+
 ### Direct work sessions
 
 `VoiceSessionBuilder::for_work(config, playback, tts, task, conversation, policy)` is an explicit Rust composition path. With `agents.conversation.enabled` off, direct composition uses host-supplied decisions. The original example configurations use the single-main path. The host supplies the semantic interpretation, both agents and business checks; the library does not automatically delegate from ordinary agent output.

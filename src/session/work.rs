@@ -39,6 +39,10 @@ pub enum WorkAction {
     Conversation,
     Delegate,
     AskPriority,
+    /// Resolve a played priority prompt without replacing the current work.
+    KeepCurrent,
+    /// Select the held request only after the supervisor validates the prompt.
+    SwitchToPending,
     Revise(WorkVersion),
     Withdraw(WorkVersion),
     Cancel(WorkVersion),
@@ -121,7 +125,9 @@ impl WorkInput<'_> {
             Some("cancel_committed") => CancelCommitted,
             Some("answer") => self.question.map_or(Clarify, Answer),
             Some("repeat") => self.work.map_or(Clarify, Repeat),
-            Some("wait" | "keep" | "switch") => Wait,
+            Some("keep") => KeepCurrent,
+            Some("switch") => SwitchToPending,
+            Some("wait") => Wait,
             _ => Clarify,
         }
     }

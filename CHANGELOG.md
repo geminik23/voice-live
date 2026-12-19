@@ -18,6 +18,9 @@
 
 ### Fixed
 
+- In work sessions, changing approval details invalidates obsolete questions without repeating an otherwise valid lookup. A deferred demo code becomes eligible only after full playback.
+- Configured conversation proposals validate their reply before applying work changes. Host-deferred choices remain pending and a muted replay no longer loses the original result.
+
 - A lookup finishing while a side answer is being generated no longer jumps ahead of that answer in a work session.
 
 - Corrected slots become `Committed` at the user turn boundary. Pending corrections cannot serve as committed speech evidence.

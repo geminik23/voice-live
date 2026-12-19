@@ -108,7 +108,7 @@ impl LogicalWork {
                 next.role = Some(Role::Work);
             }
             Wait => (),
-            Answer(_) | CancelCommitted => {
+            Answer(_) | CancelCommitted | KeepCurrent | SwitchToPending => {
                 next.action = Clarify;
                 next.role = Some(Role::Conversation);
             }
@@ -120,6 +120,8 @@ impl LogicalWork {
 
 struct Attempt {
     execution: Execution,
+    // A changed approval scope stays revoked even if the values later change back.
+    approval_stale: bool,
     finish: oneshot::Sender<Option<String>>,
 }
 
@@ -242,12 +244,28 @@ impl Managed {
         if let Some(terms) = &self.work.conditions {
             let next = self.policy.host.conditions(frame);
             if next.as_ref() != Some(terms) {
+                let lookup_changed = next.as_ref().is_none_or(|n| n.lookup != terms.lookup);
                 self.work.suspended = None;
                 self.work.question = None;
-                self.pending_question = None;
                 self.policy.hold(true, self.silent());
-                if next.as_ref().is_none_or(|n| n.lookup != terms.lookup) {
+                if lookup_changed {
                     self.work.held = true;
+                }
+                if let Some(attempt) = self.work.running.and_then(|id| self.attempts.get_mut(&id)) {
+                    attempt.approval_stale = true;
+                }
+                if self
+                    .pending_result
+                    .as_ref()
+                    .is_some_and(|p| p.reply.question.is_some())
+                {
+                    self.discard_pending();
+                }
+                // Invalidate queued and in-flight question admissions without retiring a useful read.
+                if self.pending_question.take().is_some()
+                    && let Some(id) = self.work.result
+                {
+                    self.policy.settled(id, false);
                 }
             }
         }
@@ -259,7 +277,12 @@ impl Managed {
         reply: &RenderedReply,
         source: &ReplySource,
     ) -> Result<()> {
-        let e = self.attempts[&id].execution;
+        let attempt = &self.attempts[&id];
+        let e = attempt.execution;
+        anyhow::ensure!(
+            !attempt.approval_stale || reply.question.is_none(),
+            "question belongs to a revoked approval scope"
+        );
         if self.repeat == Some(id) {
             anyhow::ensure!(
                 self.prior_allowed(id)
@@ -771,7 +794,14 @@ impl VoiceSession {
         m.policy.register(execution);
         m.policy.begin(&request, frame);
         let (finish, decision) = oneshot::channel();
-        m.attempts.insert(id, Attempt { execution, finish });
+        m.attempts.insert(
+            id,
+            Attempt {
+                execution,
+                finish,
+                approval_stale: false,
+            },
+        );
         let cancel = CancellationToken::new();
 
         self.active_tasks.insert(

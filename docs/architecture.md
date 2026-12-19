@@ -204,6 +204,14 @@ The supervisor projects the latest `WorkUpdate` from the admitted attempt, not f
 
 A checked result can wait outside the speech queue while the user talks, a correction is unresolved, an answer is pending or silence was requested. The supervisor rechecks on events and idle ticks, including after playback settlement. It checks source, deadline and policy, then issues fresh clause bindings through the same claim gate. No synthetic user turn, model rewrite or repeated tool execution is needed. Interrupted or unacknowledged playback is not a success and does not automatically loop. Explicit replay requires the original, unexpired observation. Ending the session does not persist undelivered speech.
 
+### Approval scope and proposal admission
+
+Approval scope is narrower than lookup scope. A condition change invalidates open and deferred questions and disqualifies the running attempt from supplying another question, even if the old values return. A still-relevant lookup can finish without repeating the read. A stale question is rejected, not silently rebound to the newer approval conditions. A replacement confirmation must be reviewed against the current conditions.
+
+For configured roles, the supervisor checks the proposed frame, host-selected action, choice origin and optional reply before applying slot updates, switching work or changing the speech preference. A rejected priority response does not consume its prompt. A rejected side reply does not by itself hold a valid lookup; ambiguous changes still hold related work. Independent immediate interruption remains on the candidate path. The host must explicitly select `WorkAction::KeepCurrent` or `WorkAction::SwitchToPending` for a fully played, live choice. `Wait` cannot be promoted to a switch by model text.
+
+When a verified first delivery is still pending, a request to repeat the same evidence leaves that original responsible for delivery. It does not discard the result, duplicate speech, extend the deadline or invoke the business tool again. Playback reports, not successful proposal review, establish delivery.
+
 ### Checked execution memory
 
 A role worker owns its stream through teardown and waits for the supervisor's resolution, not for playback. The next request on that role waits for verified settlement, not the legacy grace fallback. The framework adapter checks the exact Final and user boundary. It replaces an unambiguous Final with the undelivered marker; if earlier assistant messages in that exchange could be drafts, it restores the entire message savepoint rather than deleting guessed messages or splitting tool pairs. It retains successful workflow state. A cancelled execution with a changed state, missing Final, teardown timeout or failed edit isolates the role instead of admitting a successor into uncertain memory. Shutdown bounds the wait and counts aborted settlements as isolated.
