@@ -51,7 +51,8 @@ pub enum WorkAction {
 }
 
 /// Speech control is independent of the committed action and of an immediate semantic stop.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SpeechPreference {
     #[default]
     Unchanged,
@@ -105,6 +106,25 @@ pub struct WorkInput<'a> {
     pub work: Option<WorkVersion>,
     pub question: Option<Question>,
     pub frame: &'a SemanticFrame,
+}
+
+impl WorkInput<'_> {
+    /// Map a structured intent to the session snapshot. The host can restrict it further.
+    pub fn proposed_action(&self) -> WorkAction {
+        use WorkAction::*;
+        match self.assessment.intent.as_deref() {
+            Some("conversation") => Conversation,
+            Some("delegate") => Delegate,
+            Some("revise") => self.work.map_or(Clarify, Revise),
+            Some("withdraw") => self.work.map_or(Clarify, Withdraw),
+            Some("cancel") => self.work.map_or(Clarify, Cancel),
+            Some("cancel_committed") => CancelCommitted,
+            Some("answer") => self.question.map_or(Clarify, Answer),
+            Some("repeat") => self.work.map_or(Clarify, Repeat),
+            Some("wait" | "keep" | "switch") => Wait,
+            _ => Clarify,
+        }
+    }
 }
 
 /// A trusted, per-session host. No callback may perform network I/O.
@@ -205,6 +225,12 @@ impl WorkPolicy {
             state.writes = execution.answer.map(|_| execution.task);
         }
         state.executions.insert(execution.task, execution);
+    }
+
+    pub(crate) fn mark_priority(&self, task: TaskId) {
+        if let Some(execution) = self.state.lock().executions.get_mut(&task) {
+            execution.ask_priority = true;
+        }
     }
 
     pub(crate) fn close(&self, id: TaskId) {

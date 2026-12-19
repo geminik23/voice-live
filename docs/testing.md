@@ -80,6 +80,16 @@ cargo test --locked --test provider_contracts together_nemotron_korean_contract 
 
 Cartesia-specific commands follow below. Do not use a blanket `--ignored` command to check one provider: it selects unrelated paid contracts and does not arrange English TTS before English STT. On a fresh checkout the English STT fixture does not exist until the TTS contract succeeds; a stale local fixture is not the output of the current run.
 
+## Configured role integration
+
+Run from the project root with locked dependencies cached:
+
+```sh
+cargo test --locked --offline -p browser-example --test conversation
+```
+
+The test supplies mock model providers explicitly. Rust `--offline` alone does not prevent an application from calling a model. Both language configs go through `VoiceRuntime::create_session`, SDK YAML agents, bound demo tools, silent PCM and client playback reports. A ten-second virtual lookup stays live across two side questions. The harness checks the reviewed wording associated with fully acknowledged speech, not the audio quality. Compare the tool arguments after a revision, the two answers before completion and the result without a wake-up turn. The separate supervisor regression `completion_during_side_answer_waits_for_its_playback` moves completion into answer generation and playback. If an answer is missing, check the role provider calls, `voice_claim_rejected_total`, the task owner and playback reports separately. These checks are not evidence of spontaneous model behavior or live latency.
+
 ## Conversation continuity and execution isolation
 
 Run these from the repository root with the locked dependencies already cached. No API keys, audio devices or paid services are needed. The last two commands require the default `framework` feature.

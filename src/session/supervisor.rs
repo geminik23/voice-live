@@ -436,6 +436,10 @@ impl VoiceSessionBuilder {
 
     pub fn try_build(mut self) -> Result<(VoiceSession, VoiceSessionHandle)> {
         self.config.validate()?;
+        anyhow::ensure!(
+            !self.config.agents.conversation.enabled || self.managed.is_some(),
+            "conversation requires work assembly"
+        );
         let session_id = self.session_id.unwrap_or_default();
         let (event_tx, event_rx) = mpsc::channel::<VoiceEvent>(1024);
         let (semantic_tx, semantic_rx) = mpsc::channel::<SemanticResult>(1);
@@ -770,6 +774,17 @@ impl VoiceSession {
         }
 
         match event {
+            VoiceEvent::AgentStarted {
+                task_id,
+                thought_epoch,
+                ..
+            } => {
+                if self.is_task_result_current(task_id, thought_epoch)
+                    && let Some(m) = &mut self.managed
+                {
+                    m.note_started(task_id);
+                }
+            }
             VoiceEvent::LocalSpeechStarted { .. } => {
                 self.semantic_activity = self.semantic_activity.wrapping_add(1);
                 if self.semantic_mode {
@@ -1861,6 +1876,12 @@ impl VoiceSession {
     }
 
     fn maybe_spawn_semantic(&mut self) {
+        if self.config.agents.conversation.enabled
+            && matches!(self.semantic_origin, Some((AsrSource::Injection, _)))
+        {
+            // Typed input is already final. Do not run an extra provider request before the role turn.
+            return;
+        }
         if self.semantic_in_flight {
             return;
         }
@@ -2012,7 +2033,15 @@ impl VoiceSession {
             self.metrics.inc("voice_stale_semantic_result_total");
             return Ok(());
         }
-        let assessment = result.assessment.filter(SemanticAssessment::valid);
+        let mut assessment = result.assessment.filter(SemanticAssessment::valid);
+        if self.config.agents.conversation.enabled
+            && let Some(a) = &mut assessment
+        {
+            // Candidate requests are transient floor advice, not committed business input.
+            a.intent = None;
+            a.negated = false;
+            a.updates.clear();
+        }
         if assessment.is_none() && result.host_updates.is_none() {
             return Ok(());
         }
@@ -2857,19 +2886,23 @@ impl VoiceSession {
             .semantic_pending_updates
             .take()
             .filter(|(key, _, _)| Some(key) == current_key.as_ref());
-        let decision = self.managed.as_ref().map(|m| {
-            let assessment = self
-                .semantic_observation
-                .as_ref()
-                .filter(|(k, _)| Some(k) == current_key.as_ref())
-                .map(|(_, a)| a);
-            m.decide(
-                pending.is_some(),
-                assessment,
-                &self.state.semantic_frame,
-                self.monotonic_us(),
-            )
-        });
+        let decision = self
+            .managed
+            .as_ref()
+            .filter(|_| !self.config.agents.conversation.enabled)
+            .map(|m| {
+                let assessment = self
+                    .semantic_observation
+                    .as_ref()
+                    .filter(|(k, _)| Some(k) == current_key.as_ref())
+                    .map(|(_, a)| a);
+                m.decide(
+                    pending.is_some(),
+                    assessment,
+                    &self.state.semantic_frame,
+                    self.monotonic_us(),
+                )
+            });
         let sealed_source = self.transcript.current_utterance();
         let sealed = self.transcript.seal_current();
         let sealed_audio = !sealed.trim().is_empty();
@@ -2892,7 +2925,9 @@ impl VoiceSession {
         if transcript.trim().is_empty() {
             return Ok(());
         }
-        if let Some((_, updates, provenance)) = pending {
+        if let Some((_, updates, provenance)) =
+            pending.filter(|_| !self.config.agents.conversation.enabled)
+        {
             match decision.map(|d| d.action) {
                 None => {
                     self.settle_previous_turns().await?;
@@ -2939,7 +2974,11 @@ impl VoiceSession {
         self.forward_trace(&event).await;
         let previous_task = self.state.task;
         self.state.apply(&event);
-        if let Some(decision) = decision {
+        if self.config.agents.conversation.enabled {
+            self.state.task = previous_task;
+            self.admit_conversation(turn_id, transcript, revision)
+                .await?;
+        } else if let Some(decision) = decision {
             // A conversation commit is not a work transition.
             self.state.task = previous_task;
             self.commit_managed(
@@ -3162,7 +3201,8 @@ impl VoiceSession {
         }
 
         // A new main invocation supersedes this single-result cache even if it later fails.
-        if let Some(m) = &self.managed {
+        if let Some(m) = &mut self.managed {
+            m.note_progress(task_id);
             if !m.permits_progress() {
                 return Ok(());
             }
@@ -3402,12 +3442,54 @@ impl VoiceSession {
             {
                 self.retained = None;
             }
+            m.note_terminal(task_id, rendered.as_ref().ok());
             m.accept_result(task_id, rendered.is_ok());
             m.finish(task_id, Some(original.clone()));
         }
         self.active_tasks.remove(&task_id);
-        let mut spoken = Vec::new();
         let rejected = rendered.is_err();
+        match rendered {
+            Ok((reply, Some(deadline)))
+                if self
+                    .managed
+                    .as_ref()
+                    .is_some_and(|m| m.should_defer_result(task_id, &self.turn_speech)) =>
+            {
+                self.state
+                    .evidence
+                    .remove(&format!("agent_final:{task_id}"));
+                self.managed
+                    .as_mut()
+                    .unwrap()
+                    .defer_result(task_id, original, reply, deadline);
+            }
+            other => self.queue_reviewed(task_id, original, other).await?,
+        }
+        if self.managed.is_none() || self.state.active_task_id == Some(task_id) {
+            self.state.task = if self.managed.is_some() && rejected {
+                crate::interaction::TaskState::Cancelled
+            } else {
+                crate::interaction::TaskState::Completed
+            };
+            if self.managed.is_some() {
+                self.state.active_task_id = None;
+            }
+        }
+        if rejected {
+            // The turn keeps its tool history and records the reply as undelivered; the user hears the configured failure text instead of silence.
+            self.metrics.inc("voice_claim_rejected_total");
+            self.speak_failure_text().await?;
+        }
+        Ok(())
+    }
+
+    async fn queue_reviewed(
+        &mut self,
+        task_id: TaskId,
+        original: String,
+        rendered: Result<(RenderedReply, Option<u64>)>,
+    ) -> Result<()> {
+        let mut spoken = Vec::new();
         if let Ok((
             RenderedReply {
                 text,
@@ -3483,21 +3565,6 @@ impl VoiceSession {
                 clauses: spoken,
             },
         );
-        if self.managed.is_none() || self.state.active_task_id == Some(task_id) {
-            self.state.task = if self.managed.is_some() && rejected {
-                crate::interaction::TaskState::Cancelled
-            } else {
-                crate::interaction::TaskState::Completed
-            };
-            if self.managed.is_some() {
-                self.state.active_task_id = None;
-            }
-        }
-        if rejected {
-            // The turn keeps its tool history and records the reply as undelivered; the user hears the configured failure text instead of silence.
-            self.metrics.inc("voice_claim_rejected_total");
-            self.speak_failure_text().await?;
-        }
         Ok(())
     }
 
@@ -3619,6 +3686,9 @@ impl VoiceSession {
             }
         }
 
+        if self.is_conversation_proposal(task_id) {
+            return self.on_conversation_proposal(task_id, text).await;
+        }
         self.on_strict_final(task_id, text).await
     }
 
@@ -3646,6 +3716,7 @@ impl VoiceSession {
         // The failed turn may have left a user message with no reply. Roll it
         // back: the user is asked to repeat, and memory stays well paired.
         if kind == Some(ActiveTaskKind::MainTurn) {
+            self.note_failure(task_id);
             if self.managed.is_some() && self.state.active_task_id == Some(task_id) {
                 self.state.active_task_id = None;
             }

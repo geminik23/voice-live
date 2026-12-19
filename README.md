@@ -76,7 +76,9 @@ For a browser check without live STT/TTS, use the [English](examples/browser/con
 - **Playback-based memory.** Client playback reports determine how much of the final assistant reply is kept in memory.
 - **Business outcome checks.** The default renderer checks named outcomes against the current turn's tool records. An unconfirmed write blocks the reply.
 
-Direct Rust hosts can opt into [work sessions](docs/deployment.md#direct-work-sessions) to keep one request alive across side questions. This requires host-supplied semantic decisions, isolated role agents and authorization policies. The examples and default `VoiceRuntime` still use single-main turn handling.
+Direct Rust hosts can opt into [work sessions](docs/deployment.md#direct-work-sessions) to keep one request alive across side questions. This requires host-supplied semantic decisions, isolated role agents and authorization policies. The default `VoiceRuntime` and original samples still use single-main turn handling.
+
+An experimental [two-role configuration](docs/configuration.md#configured-conversation-and-work) connects a tool-free conversation agent and one background task through the same playback path. A side question can receive a direct answer while the lookup continues. The supervisor delivers an eligible result without another user turn. This path requires a session-local work host; it has been exercised with offline models, not validated for live free-form speech. See the [offline exercise](docs/testing.md#configured-role-integration).
 
 ## Known limitations
 

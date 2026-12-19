@@ -58,6 +58,7 @@ Module layout of `.`. The `framework` feature (enabled by default) pulls in the 
 | `supervisor.rs` | Event orchestration with consumed-audio and speech admission, bounded semantic and compatibility extraction, candidate provenance/journal rollback, dependency-scoped work invalidation, deep-task admission, reply admission (unconfirmed-write check, optional policy review, one retained record and failure text on rejection), retiring a task's queued progress when the task ends, `speech_language` in the turn brief when configured, playback recovery, and worker-finished turn resolution |
 | `work.rs` | Direct host contracts: `WorkHost`, `WorkAgent`, `WorkPolicy`, versioned actions, conditions, questions and operation reconciliation |
 | `supervisor/work.rs` | Opt-in work and foreground routing, condition transitions, execution ownership and delivery tracking |
+| `supervisor/conversation.rs` | Committed conversation admission, structured proposals, priority selection and the per-attempt work update projection. The configured path shares the logical transition and delivery owners in `supervisor/work.rs`. |
 | `supervisor/execution.rs` | Per-role worker admission, bounded teardown, checked settlement and isolation independent of playback |
 | `task_runner.rs` | Manages `ActiveTask` and forwards stream events for both session modes. Dropping the stream requests framework teardown |
 | `tts_worker.rs` | Complete authorized act → cache hook or duplex text admission/audio drain, request/open deadlines, response/format/sequence validation, pre-admission provider error preservation, policy and expiry checks across provider opening, and cancellation registry |
@@ -106,6 +107,7 @@ Module layout of `.`. The `framework` feature (enabled by default) pulls in the 
 | `RuntimeAgent` (task/speculative/deep; explicit legacy interaction) | **Per session** | Holds conversation memory and serializes root turns per runtime |
 | Configured semantic interaction brain | **Per session** | Direct LLM inference from the current snapshot, without conversation memory |
 | Task agent conversation memory | **Per session, owned by voice-live** | To reconcile replies with what was heard and roll back turns |
+| Configured role pair | **Per session** | `runtime.rs` builds independent owned-memory adapters, a transient candidate brain and a fresh `WorkPolicy` through `RuntimePolicies::with_work_host`. `with_role_models` can inject providers. |
 | Optional `SessionPolicy` | **Per session** | `VoiceRuntime::create_session` builds it before the agent and shares it with the supervisor and bound main tools, not other clients |
 | `InjectionQueue` | **Per session** | One client's input must not become another client's transcript |
 | Host tools (`RuntimePolicies` task and speculative tools) | Shared | Model an external system; the browser example's reservation backend in `examples/browser/src/reservation.rs` is one such host tool set |

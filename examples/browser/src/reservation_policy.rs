@@ -409,6 +409,12 @@ impl SessionPolicy for ReservationPolicy {
     fn review(&self, evidence: ReplyEvidence<'_>) -> Result<ReviewedReply> {
         let mut state = self.state.lock();
         ensure!(state.active == Some(evidence.task_id), "stale execution");
+        self.review_for(&mut state, evidence)
+    }
+}
+
+impl ReservationPolicy {
+    fn review_for(&self, state: &mut State, evidence: ReplyEvidence<'_>) -> Result<ReviewedReply> {
         let raw = evidence.proposal.trim();
         let proposal: Proposal = if raw.starts_with('{') {
             serde_json::from_str(raw)?
@@ -534,7 +540,7 @@ impl SessionPolicy for ReservationPolicy {
                     if let Some(booking) = proposal.booking {
                         deadline = deadline.min(self.clock.now_us().saturating_add(60_000_000));
                         question = Some(ExpectedAnswerType::FreeText);
-                        self.ask(&mut state, booking, search, deadline)?
+                        self.ask(state, booking, search, deadline)?
                     } else if search.options.is_empty() {
                         if self.ko {
                             "가능한 곳이 없습니다.".into()
@@ -585,6 +591,217 @@ impl SessionPolicy for ReservationPolicy {
             } else {
                 ReplySource::Current
             },
+        })
+    }
+}
+
+use voice_live::session::work::{
+    Conditions, Decision, Effect, Execution, Role, WorkHost, WorkInput, WorkVersion,
+};
+
+/// Keep the business permit and receipt with the work role, never the latest conversation turn.
+pub struct ReservationWorkHost {
+    business: ReservationPolicy,
+    lookup: Mutex<Option<Value>>,
+    facts: Mutex<Option<(WorkVersion, u64, Value)>>,
+}
+
+impl ReservationWorkHost {
+    pub fn new(
+        session: SessionId,
+        clock: ClockRef,
+        store: Arc<Mutex<ReservationStore>>,
+        language: &str,
+    ) -> Self {
+        Self {
+            business: ReservationPolicy::new(session, clock, store, language),
+            lookup: Mutex::default(),
+            facts: Mutex::default(),
+        }
+    }
+
+    fn lookup(get: impl Fn(&str) -> Option<Value>) -> Option<Value> {
+        Some(json!({
+            "date":get("date")?.as_str()?, "time":get("time")?.as_str()?,
+            "party_size":get("party_size")?.as_u64().filter(|n| (1..=100).contains(n))?,
+            "area":get("area").unwrap_or(json!("")),
+            "parking_required":get("parking_required").unwrap_or(json!(false)),
+            "window_seat_preferred":get("window_seat_preferred").unwrap_or(json!(false)),
+        }))
+    }
+}
+
+impl WorkHost for ReservationWorkHost {
+    fn decide(&self, input: WorkInput<'_>) -> Decision {
+        Decision {
+            action: input.proposed_action(),
+            speech: Default::default(),
+        }
+    }
+
+    fn conditions(&self, frame: &SemanticFrame) -> Option<Conditions> {
+        Some(Conditions {
+            lookup: Self::lookup(|key| frame.slot_value(key).cloned())?,
+            approval: json!([
+                frame.slot_value("restaurant_id"),
+                frame.slot_value("customer_name"),
+                frame.slot_value("window_seat_requested")
+            ]),
+        })
+    }
+
+    fn input(&self, injected: Option<&str>) {
+        self.business.input(injected);
+    }
+
+    fn begin(&self, e: Execution, request: &AgentTurnRequest, frame: &SemanticFrame) {
+        if e.role == Role::Work {
+            *self.lookup.lock() = self.conditions(frame).map(|terms| terms.lookup);
+            self.business.begin(request, frame);
+        }
+    }
+
+    fn current(&self, e: Execution) -> bool {
+        e.role == Role::Conversation || self.business.current(e.task)
+    }
+
+    fn authorize(&self, e: Execution, sender: &str, tool: &str, args: &Value) -> Option<Uuid> {
+        match tool {
+            "search_availability" if e.answer.is_none() => {
+                let terms = Self::lookup(|key| args.get(key).cloned())?;
+                if self.lookup.lock().as_ref() != Some(&terms) {
+                    return None;
+                }
+            }
+            "reserve_restaurant" if e.answer.is_some() => (),
+            _ => return None,
+        }
+        if !self.business.allow_tool(e.task, sender, tool, args) {
+            return None;
+        }
+        if tool == "reserve_restaurant" {
+            self.business.state.lock().last_attempt.map(|key| key.1)
+        } else {
+            Some(Uuid::new_v4())
+        }
+    }
+
+    fn effect(&self, operation: Uuid) -> Effect {
+        if self
+            .business
+            .store
+            .lock()
+            .reservations_by_key
+            .contains_key(&(self.business.session, operation))
+        {
+            Effect::Confirmed
+        } else {
+            Effect::Unknown
+        }
+    }
+
+    fn revoke(&self, task: TaskId) {
+        let mut state = self.business.state.lock();
+        if state.active == Some(task) {
+            self.business.revoke(&mut state);
+        }
+    }
+
+    fn delivered(&self, e: Execution, full: bool) {
+        if e.role == Role::Work {
+            self.business.settled(e.task, full);
+        }
+    }
+
+    fn facts(&self, version: WorkVersion) -> Option<Value> {
+        self.facts
+            .lock()
+            .as_ref()
+            .filter(|(v, until, _)| *v == version && self.business.clock.now_us() < *until)
+            .map(|(_, _, value)| value.clone())
+    }
+
+    fn review(&self, e: Execution, evidence: ReplyEvidence<'_>) -> Result<ReviewedReply> {
+        if e.role == Role::Work {
+            let reviewed = self.business.review(ReplyEvidence { ..evidence })?;
+            if let [p] = evidence.current
+                && reviewed.reply.records.contains(&p.record_id)
+                && p.usable()
+            {
+                let value = if p.operation == "search_availability" {
+                    let search = self.business.search(p)?;
+                    json!({"time":search.time,"date":search.date,"party_size":search.party_size,"options":search.options.iter().take(8).map(|o| (&o.id,&o.name,o.parking)).collect::<Vec<_>>()})
+                } else {
+                    let receipt: ReservationRecord = serde_json::from_str(&p.output)?;
+                    json!({"status":receipt.status,"time":receipt.time,"suffix":receipt.confirmation_suffix})
+                };
+                *self.facts.lock() =
+                    Some((e.version.expect("work"), reviewed.expires_at_us, value));
+            }
+            return Ok(reviewed);
+        }
+        // A side answer must not call begin/settled on the still-running lookup.
+        let mut state = State {
+            last_attempt: self.business.state.lock().last_attempt,
+            ..Default::default()
+        };
+        let proposal: Proposal = serde_json::from_str(evidence.proposal)?;
+        ensure!(
+            proposal.booking.is_none(),
+            "conversation cannot issue a permit"
+        );
+        ensure!(
+            e.ask_priority == (proposal.outcome.as_deref() == Some("priority")),
+            "mismatched priority prompt"
+        );
+        let ko = self.business.ko;
+        let (text, class, source) = match proposal.outcome.as_deref() {
+            Some("area") => {
+                let area = evidence
+                    .frame
+                    .slot_value("area")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow::anyhow!("missing area"))?;
+                ensure!(
+                    self.business
+                        .store
+                        .lock()
+                        .restaurants
+                        .iter()
+                        .any(|o| o.area == area),
+                    "unknown area"
+                );
+                (
+                    if ko {
+                        format!("{area}이라고 말씀하셨어요.")
+                    } else {
+                        format!("You said {area}.")
+                    },
+                    ClaimClass::Factual,
+                    ReplySource::CommittedSlot("area".into()),
+                )
+            }
+            Some("priority") => (
+                if ko {
+                    "어떤 요청을 먼저 처리할까요?"
+                } else {
+                    "Which request should I handle first?"
+                }
+                .into(),
+                ClaimClass::Phatic,
+                ReplySource::Current,
+            ),
+            _ => return self.business.review_for(&mut state, evidence),
+        };
+        Ok(ReviewedReply {
+            reply: RenderedReply {
+                text,
+                class,
+                question: None,
+                records: vec![],
+            },
+            source,
+            expires_at_us: self.business.clock.now_us().saturating_add(30_000_000),
         })
     }
 }

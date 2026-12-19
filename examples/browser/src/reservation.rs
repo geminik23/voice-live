@@ -13,8 +13,8 @@ use voice_live::SessionId;
 
 #[path = "reservation_policy.rs"]
 mod policy;
-pub use policy::ReservationPolicy;
 use policy::{Booking, Permit};
+pub use policy::{ReservationPolicy, ReservationWorkHost};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RestaurantOption {

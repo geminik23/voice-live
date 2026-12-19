@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes the runtime's actual architecture and current contracts. Unless stated otherwise, main-turn cancellation, question hints and playback-driven agent memory refer to `VoiceRuntime` and `VoiceSessionBuilder::new`. Direct hosts can instead select [independent work and execution lifetimes](#independent-work-and-execution-lifetimes) at construction.
+This document describes the runtime's actual architecture and current contracts. Unless stated otherwise, main-turn cancellation, question hints and playback-driven agent memory refer to default `VoiceRuntime` sessions and `VoiceSessionBuilder::new`. Direct hosts can instead select [independent work and execution lifetimes](#independent-work-and-execution-lifetimes) at construction.
 
 ## Overall structure
 
@@ -193,6 +193,16 @@ When a state transition regenerates a reply, ai-agents (as tested with 1.0.11) *
 An independent request while busy prompts a priority check rather than replacing the work. A correction candidate holds related output and revokes permission for a new write even after local VAD ends. A withdrawn candidate can release a valid result; silence or interpretation failure alone cannot confirm a correction. An explicit silence preference suppresses delivery until resumed. Stopping a spoken explanation, cancelling pending work, and asking to reverse an existing transaction are separate actions. The last requires a new authorized host operation, not a rollback.
 
 Only an answer to a current, unexpired, fully delivered question can make a write eligible. The host still authorizes the exact effect and supplies an operation key. After dispatch the effect is unknown until the host confirms or rejects it. `WorkPolicy::reconcile` consults the original key, independently of the live attempt; it never promotes a stale receipt to a new result. No automatic retries or durable backend recovery are provided.
+
+### Configured conversation and delivery
+
+The [opt-in mode](configuration.md#configured-conversation-and-work) uses the same work supervisor. Audio candidates get transient, single-flight floor assessments from the conversation provider without entering agent memory. Only the timing and interruption advice is used. Typed Finals skip this call. A committed turn starts one tool-free root turn with the original transcript. A validated proposal can carry a direct answer alongside a work change. A stop on a candidate does not consume the rest of the utterance. The host interprets structured intent and normalizes the lookup and approval dependencies; it does not wait for inference. Slots become usable only after commit and validated work updates.
+
+The conversation lane retains up to eight additional committed inputs. It does not merge them or cancel the preceding computation merely because another input committed. Overflow is counted, holds work and requests the configured failure notice where speech is allowed. Unclear interpretation cannot authorize a write. An intervening question can leave a suspended question reference in the brief, not a live approval. A competing request can replace the original only after an acknowledged priority question and an explicit valid selection; the held request keeps its own transcript.
+
+The supervisor projects the latest `WorkUpdate` from the admitted attempt, not from arbitrary model progress strings. Work identity, revision, task and epoch identify the origin. A start, first tool progress and terminal outcome have increasing phase numbers. A terminal can require input, confirm completion, fail or leave an effect unknown. Repeated or retired terminals cannot open a second delivery. This is an in-session projection, not a persistent event stream or a new wire protocol.
+
+A checked result can wait outside the speech queue while the user talks, a correction is unresolved, an answer is pending or silence was requested. The supervisor rechecks on events and idle ticks, including after playback settlement. It checks source, deadline and policy, then issues fresh clause bindings through the same claim gate. No synthetic user turn, model rewrite or repeated tool execution is needed. Interrupted or unacknowledged playback is not a success and does not automatically loop. Explicit replay requires the original, unexpired observation. Ending the session does not persist undelivered speech.
 
 ### Checked execution memory
 

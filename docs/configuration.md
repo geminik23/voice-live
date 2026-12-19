@@ -361,9 +361,35 @@ them.
 - Unsupported conversion: raise `ProviderError` and discard the audio (do not
   send it to the provider at the wrong rate)
 
+## Configured conversation and work
+
+The original single-main configuration remains the default. The following excerpt is relative to a browser language directory. Use the complete [English](../examples/browser/configs/en/voice-runtime.conversation.yaml) or [Korean](../examples/browser/configs/ko/voice-runtime.conversation.yaml) file with its host policies. These are **not keyless launch configs**. For an offline check use [the integration tests](testing.md#configured-role-integration).
+
+```yaml
+agents:
+  conversation:
+    enabled: true
+    spec: ../../agents/conversation.yaml
+    timeout_ms: 5000
+  task:
+    spec: ../../agents/reservation-work.yaml
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `agents.conversation.enabled` | `false` | Select two isolated roles at session creation; requires `framework`, a work host and distinct task and conversation specs. |
+| `agents.conversation.spec` | unset | Tool-free SDK YAML, resolved relative to the runtime file. |
+| `agents.conversation.timeout_ms` | `5000` | Positive deadline for committed conversation inference after lane admission, separate from `agents.task.timeout_ms`. |
+
+In this mode `agents.interaction.minimum_interval_ms` and `timeout_ms` control transient candidate requests to the conversation provider. Do not enable or assign an interaction spec, deep or speculative execution, a legacy session policy, or explicit interaction, text or slot overrides. These combinations fail rather than silently changing execution policy. Configured role sessions do not use the development fallback. Rust callers constructing exhaustive `AgentsConfig` literals must add `conversation: Default::default()` or use struct update syntax.
+
+Each role requires a `system_prompt` rendering `{{ context.voice.brief }}` and required runtime `context.voice` without a default. This initial profile permits only `name`, `version`, `description`, `context`, `system_prompt`, `tools`, `memory`, `streaming`, `llms` and `llm`. Memory must be in-memory. Arbitrary workflow state restoration, extensions and unbound tools are not supported. Only the task may name tools, each declared once with an effect and supplied by the host. Session construction rejects missing providers or invalid bindings.
+
+The conversation Final is a JSON object with `assessment` (the semantic assessment shape), optional `speech` (`unchanged`, `results_only`, `silent`, `resume`), `revision`, `question` and a host-reviewed `reply`. A reply can accompany an update or be absent for a delegation. `WorkInput::proposed_action` maps structured intent, not transcript words. A revision must match the current execution snapshot for a change, cancellation, withdrawal, answer, replay or priority selection. An answer must name the active, fully played question ID. No model field is an execution credential. See the [example spec](../examples/browser/agents/conversation.yaml) for the proposal vocabulary.
+
 ## Framework integration
 
-With `framework` enabled and `agents.task.spec` present, runtime startup probes the spec and credentials; actual `RuntimeAgent` construction through `AgentBuilder` occurs separately for each session. Built-in development setups (`mock`/`inject` ASR plus `mock` TTS) use the explicit `speech.mock_reply` text on probe failure. Without it the mock reply is empty, which is rejected like any other empty reply (the user hears `speech.failure_text` if configured). Live built-in providers and injected providers fail strictly. An injected task spec without the `framework` feature is rejected rather than silently selecting the mock agent; omit the spec for an intentionally keyless injected setup.
+In the default single-main mode with `framework` enabled and `agents.task.spec` present, runtime startup probes the spec and credentials; actual `RuntimeAgent` construction through `AgentBuilder` occurs separately for each session. Built-in development setups (`mock`/`inject` ASR plus `mock` TTS) use the explicit `speech.mock_reply` text on probe failure. Without it the mock reply is empty, which is rejected like any other empty reply (the user hears `speech.failure_text` if configured). Live built-in providers and injected providers fail strictly. An injected task spec without the `framework` feature is rejected rather than silently selecting the mock agent; omit the spec for an intentionally keyless injected setup.
 
 A new brain is created **for each session**. `RuntimeAgent` holds conversation memory, so sharing one would mix transcripts between clients. Host tool objects, passed through `RuntimePolicies::with_task_tools` and `with_speculative_tools`, and their backend are shared across sessions; the library ships no business tools. Shared speech factories and metrics are described in the [module reference](modules.md#per-session-vs-shared).
 Speculative and Deep use separate `RuntimeAgent` instances because root turns on one runtime are serialized. The configured semantic interpreter instead calls its selected LLM provider directly without conversation memory; an explicitly supplied legacy `RuntimeInteractionBrain` can still wrap a separate agent. Enabling Speculative requires a dedicated `spec`, a nonempty `allowed_tools` list, and `allow_pure_read: true`; every allowlisted tool must be declared `pure_read` in `tools.effects`.

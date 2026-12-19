@@ -145,9 +145,15 @@ Use `VoiceRuntime::build_with_policies(config, providers, RuntimePolicies)` to s
 
 `RuntimePolicies::with_session_policy` takes a factory from `(SessionId, ClockRef)` to `Arc<dyn SessionPolicy>`. It runs once per session. For direct composition give the same instance to `VoiceSessionBuilder::with_session_policy` and `VoiceAgentHooks::with_session_policy`, and wrap each main tool with `hooks.bind_tool`. A custom agent must separately guard its own effects. The hook does not secure unrelated SDK facilities or unbound tools. The adapter's per-turn sender identifies execution provenance, not an authenticated user. Policy callbacks are synchronous: use bounded local state, not network calls. The policy selects a source, verifies the expression and can delegate receipt checks to the supplied renderer. Omitting the policy preserves the original renderer contract.
 
+### Configured work sessions
+
+`VoiceRuntime::build_with_policies` accepts [separate role specs](configuration.md#configured-conversation-and-work) and `RuntimePolicies::with_work_host`. The factory receives a session ID and monotonic clock and must create a fresh `WorkHost`. Register task tools with `with_task_tools`; YAML does not grant permission. `create_session` constructs and checks both roles before starting the session. `with_role_models` can supply providers by role instead of resolving YAML credentials. Keep model state isolated and do not share an agent or mutable host authority between clients.
+
+The browser binary selects `ReservationWorkHost` for `voice-runtime.conversation.yaml`. The example keeps the existing exact typed code requirement and uses a constrained vocabulary for general speech. Side answers use verified committed details, not booking authority. These configurations use mock audio but can send transcripts, recent inputs, heard text, committed slots and verified business context to OpenAI using `OPENAI_API_KEY`, incurring charges. They are experimental, not a verified live dialogue setup. Use synthetic data and the [offline test](testing.md#configured-role-integration) instead for a credential-free exercise.
+
 ### Direct work sessions
 
-`VoiceSessionBuilder::for_work(config, playback, tts, task, conversation, policy)` is an explicit Rust composition path. It is not a `VoiceRuntime` YAML switch. Existing examples use the single-main path. The host supplies the semantic interpretation, both agents and business checks; the library does not automatically delegate from ordinary agent output.
+`VoiceSessionBuilder::for_work(config, playback, tts, task, conversation, policy)` is an explicit Rust composition path. With `agents.conversation.enabled` off, direct composition uses host-supplied decisions. The original example configurations use the single-main path. The host supplies the semantic interpretation, both agents and business checks; the library does not automatically delegate from ordinary agent output.
 
 1. Create a fresh `WorkPolicy::new(host)` for this session. `WorkHost::decide` maps validated semantic assessments to a `Decision` with an independent speech preference. `conditions` returns normalized lookup and approval values or `None` for unresolved conditions. Explicitly propose a revision for changes, and distinguish withdrawing a candidate from cancelling work. The host must not take model-selected IDs as authority.
 2. Supply independent `WorkAgent` instances. For the framework use separate runtimes, hooks and owned memories via `AiAgentsCognitiveAgent::with_turn_memory`. Create each set of hooks with `VoiceAgentHooks::with_session_policy` using the same work policy. Bind every task tool with its hooks, declare its effect, and install no tools on the conversation role. Do not expose unbound tools, MCP, spawning or other out-of-band effects. The library cannot inspect arbitrary custom agents or secure those paths. Never reuse a role across sessions.
@@ -224,6 +230,9 @@ voice_turn_resolved_total            Turns settled in memory using the heard res
 voice_turn_heard_partially_total     Audible resolutions whose heard text differs from the original agent Final
 voice_turn_discarded_total           Turns rolled back from memory (stale, failed, or superseded)
 voice_task_superseded_total          Turns canceled when the next turn commits during inference
+voice_conversation_overflow_total    Committed requests rejected at the configured role backlog limit
+voice_work_delivery_attempt_total    Deferred results released to the checked speech path
+voice_work_delivery_invalidated_total Deferred results discarded at release after invalidation or expiry
 voice_semantic_timeout_total         Semantic interpretation requests that missed agents.interaction.timeout_ms
 ```
 

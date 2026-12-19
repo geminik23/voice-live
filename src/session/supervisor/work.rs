@@ -1,7 +1,10 @@
+#[path = "conversation.rs"]
+mod conversation;
 use super::execution::Lane;
 use super::*;
 use crate::interaction::TaskState;
 use crate::session::work::*;
+use conversation::{Dialogue, WorkUpdate};
 use tokio::sync::oneshot;
 
 #[derive(Default)]
@@ -10,6 +13,8 @@ struct LogicalWork {
     conditions: Option<Conditions>,
     running: Option<TaskId>,
     question: Option<Question>,
+    suspended: Option<Question>,
+    update: Option<WorkUpdate>,
     held: bool,
     delivered: bool,
     result: Option<TaskId>,
@@ -42,6 +47,13 @@ impl LogicalWork {
             answer: None,
         };
         let question = self.question.take();
+        if matches!(action, Conversation | Wait | AskPriority | Clarify) {
+            self.suspended = question
+                .or(self.suspended)
+                .filter(|q| q.expires_at_us > now);
+        } else {
+            self.suspended = None;
+        }
         match action {
             Delegate | Revise(_) => {
                 if let Some(terms) = terms {
@@ -111,7 +123,17 @@ struct Attempt {
     finish: oneshot::Sender<Option<String>>,
 }
 
+// A checked result has no speech identity until it actually gets the floor.
+struct PendingResult {
+    source: Execution,
+    original: String,
+    reply: RenderedReply,
+    deadline: u64,
+}
+
 pub(super) struct Managed {
+    pending_result: Option<PendingResult>,
+    dialogue: Option<Dialogue>,
     pub policy: Arc<WorkPolicy>,
     worker: Lane,
     conversation: Lane,
@@ -172,6 +194,46 @@ impl Managed {
             && !self.policy.held()
     }
 
+    pub fn note_started(&mut self, id: TaskId) {
+        if self.work.running == Some(id) && self.work.update.is_none() {
+            self.work.update = Some(WorkUpdate::new(self.attempts[&id].execution));
+        }
+    }
+
+    pub fn should_defer_result(&self, id: TaskId, turns: &HashMap<TaskId, TurnSpeech>) -> bool {
+        self.work.origin.is_some_and(|e| e.task == id)
+            && (self.dialogue.is_some()
+                || self.foreground.is_some()
+                || turns.keys().any(|owner| {
+                    self.policy
+                        .execution(*owner)
+                        .is_some_and(|e| e.role == Role::Conversation)
+                }))
+    }
+
+    pub fn defer_result(
+        &mut self,
+        id: TaskId,
+        original: String,
+        reply: RenderedReply,
+        deadline: u64,
+    ) {
+        let source = self.policy.execution(id).expect("accepted work owner");
+        self.discard_pending();
+        self.pending_result = Some(PendingResult {
+            source,
+            original,
+            reply,
+            deadline,
+        });
+    }
+
+    fn discard_pending(&mut self) {
+        if let Some(result) = self.pending_result.take() {
+            self.policy.settled(result.source.task, false);
+        }
+    }
+
     pub fn prior_allowed(&self, id: TaskId) -> bool {
         self.repeat == Some(id) && !self.work.held && self.work.result.is_some()
     }
@@ -180,6 +242,7 @@ impl Managed {
         if let Some(terms) = &self.work.conditions {
             let next = self.policy.host.conditions(frame);
             if next.as_ref() != Some(terms) {
+                self.work.suspended = None;
                 self.work.question = None;
                 self.pending_question = None;
                 self.policy.hold(true, self.silent());
@@ -243,7 +306,8 @@ impl Managed {
     }
 
     pub fn release_candidate(&self) {
-        self.policy.hold(self.work.held, self.silent());
+        let analyzing = self.dialogue.as_ref().is_some_and(|d| d.busy());
+        self.policy.hold(self.work.held || analyzing, self.silent());
     }
 
     pub fn decide(
@@ -351,6 +415,9 @@ impl Managed {
                 self.work.question = Some(q);
             }
         }
+        if let Some(d) = &mut self.dialogue {
+            d.settle_choice(id, full, now);
+        }
         self.policy.settled(id, full);
     }
 }
@@ -368,6 +435,13 @@ impl VoiceSessionBuilder {
     ) -> Self {
         let mut builder = Self::new(config, playback, tts, task.clone());
         builder.managed = Some(Managed {
+            pending_result: None,
+            dialogue: builder
+                .config
+                .agents
+                .conversation
+                .enabled
+                .then(Dialogue::default),
             policy,
             worker: Lane::new(task),
             conversation: Lane::new(conversation),
@@ -400,6 +474,7 @@ impl VoiceSession {
 
     fn clear_work_result(&mut self) {
         let m = self.managed.as_mut().unwrap();
+        m.discard_pending();
         if let Some(id) = m.work.result.take() {
             self.pending_speech
                 .retain(|act| self.act_owner.get(&act.id) != Some(&id));
@@ -407,6 +482,8 @@ impl VoiceSession {
         }
         m.work.delivered = false;
         m.work.origin = None;
+        m.work.update = None;
+        m.work.suspended = None;
         m.pending_question = None;
         m.work.question = None;
         self.retained = None;
@@ -429,7 +506,12 @@ impl VoiceSession {
             return Ok(());
         }
         self.semantic_stop_seen = Some(origin);
-        if let Some(id) = self.managed.as_ref().and_then(|m| m.foreground) {
+        if let Some(id) = self
+            .managed
+            .as_ref()
+            .filter(|m| m.dialogue.is_none())
+            .and_then(|m| m.foreground)
+        {
             self.retire_execution(id);
         }
         if key.target.is_some() || !self.pending_speech.is_empty() {
@@ -545,6 +627,31 @@ impl VoiceSession {
             self.commit_managed(turn, input, rev, decision, frame)
                 .await?;
         }
+        self.start_next_conversation();
+        let m = self.managed.as_mut().unwrap();
+        if let Some(pending) = &m.pending_result {
+            let source = pending.source;
+            if pending.deadline <= self.clock.now_us()
+                || source.version != m.work.version
+                || m.work.result != Some(source.task)
+            {
+                m.discard_pending();
+                self.metrics.inc("voice_work_delivery_invalidated_total");
+            } else if !m.holds(source.task)
+                && !m.silent()
+                && self.turn_speech.is_empty()
+                && self.speech_records.is_empty()
+            {
+                let result = m.pending_result.take().unwrap();
+                self.metrics.inc("voice_work_delivery_attempt_total");
+                self.queue_reviewed(
+                    source.task,
+                    result.original,
+                    Ok((result.reply, Some(result.deadline))),
+                )
+                .await?;
+            }
+        }
         Ok(())
     }
 
@@ -564,7 +671,14 @@ impl VoiceSession {
             Role::Work => &managed.worker,
             Role::Conversation => &managed.conversation,
         }
-        .worker(self);
+        .worker(
+            self,
+            if role == Role::Conversation && managed.dialogue.is_some() {
+                self.config.agents.conversation.timeout_ms
+            } else {
+                self.config.agents.task.timeout_ms
+            },
+        );
         let m = self.managed.as_mut().unwrap();
         let version = m.work.version;
         let execution = Execution {
@@ -579,6 +693,7 @@ impl VoiceSession {
         match role {
             Role::Work => {
                 m.work.running = Some(id);
+                m.work.update = None;
                 self.state.active_task_id = Some(id);
                 self.state.task = TaskState::Reasoning;
             }
@@ -611,17 +726,30 @@ impl VoiceSession {
             .committed_user_turns
             .iter()
             .rev()
+            .skip_while(|t| t.turn_id != turn)
             .skip(1)
             .take(8)
             .map(|t| t.transcript.chars().take(512).collect::<String>())
             .collect();
+        let update = m
+            .work
+            .update
+            .as_ref()
+            .filter(|u| u.valid(self.clock.now_us()));
         let facts = version
-            .filter(|_| !m.work.held && m.work.origin.is_some())
+            .filter(|_| {
+                !m.work.held && m.work.origin.is_some() && (update.is_some() || answer.is_some())
+            })
             .and_then(|v| m.policy.host.facts(v))
             .filter(|f| f.to_string().len() <= 4096);
         let data = serde_json::json!({
             "work":version.map(|v|(v.id.to_string(),v.revision)),
             "verified_facts":facts,
+            "update":update,
+            "speech_preference":m.preference,
+            "question":m.work.question.filter(|q| q.expires_at_us > self.clock.now_us()).map(|q|(q.id,q.expected)),
+            "suspended_question":m.work.suspended.filter(|q| q.expires_at_us > self.clock.now_us()).map(|q|(q.id,q.expected)),
+            "priority_request":m.dialogue.as_ref().and_then(|d| d.priority_request(self.clock.now_us())),
             "result_delivered":m.work.delivered,
             "held":m.work.held,
             "ask_priority":execution.ask_priority,

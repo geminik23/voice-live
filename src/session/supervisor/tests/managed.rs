@@ -819,3 +819,41 @@ async fn playback_does_not_own_execution_or_authorize_replay() {
     assert_eq!(r.t.scripts.started.lock().len(), 1);
     r.close(3).await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn completion_during_side_answer_waits_for_its_playback() {
+    for during_playback in [false, true] {
+        let mut r = Rig::new(false, false);
+        let first = r.t.first().await;
+        r.t.at(9).await;
+        r.propose(WorkAction::Conversation, SpeechPreference::Unchanged);
+        r.chat
+            .next
+            .lock()
+            .push_back(FakeAgent::scripted_only(vec![TimedCognitiveEvent {
+                after_ms: if during_playback { 0 } else { 800 },
+                event: CognitiveEvent::Final {
+                    text: "Four.".into(),
+                },
+            }]));
+        r.t.utter(FIRST, assessment(UserSpeechState::Complete, Some(true)))
+            .await;
+        let VoiceEvent::AgentStarted { task_id, .. } = r.t.receive().await else {
+            panic!()
+        };
+        if !during_playback {
+            r.t.returned(&first).await;
+            assert!(r.t.session.state.active_speech_id.is_none());
+        }
+        r.t.final_for(task_id).await;
+        let answer = r.t.playing(Some(task_id), "Four.").await;
+        if during_playback {
+            r.t.returned(&first).await;
+        }
+        assert_eq!(r.t.session.state.active_speech_id, Some(answer));
+        r.t.ack(answer).await;
+        r.t.delivered(first.task_id, RESULT).await;
+        assert_eq!(r.t.scripts.started.lock().len(), 1);
+        r.close(2).await;
+    }
+}

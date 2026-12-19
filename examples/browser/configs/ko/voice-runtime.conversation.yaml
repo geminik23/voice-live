@@ -1,0 +1,27 @@
+# Opt-in two-role demo. Mock speech does not disable external model calls.
+# Offline tests supply both models explicitly. Never send personal data.
+version: 1
+asr: {provider: inject}
+tts: {provider: mock, language: Korean}
+observability: {event_log: false}
+dev: {allow_text_injection: true}
+agents:
+  conversation: {enabled: true, spec: ../../agents/conversation.yaml, timeout_ms: 5000}
+  task: {spec: ../../agents/reservation-work.yaml, timeout_ms: 30000}
+  interaction: {minimum_interval_ms: 250, timeout_ms: 1500}
+tools:
+  effects: {search_availability: pure_read, reserve_restaurant: transactional_write}
+speech:
+  failure_text: "다시 말씀해 주시겠어요?"
+  outcomes:
+    availability_checked:
+      operation: search_availability
+      class: factual
+      receipt_fields: {status: searched}
+      bindings: [date, time, party_size]
+    reserved:
+      operation: reserve_restaurant
+      class: transactional
+      receipt_fields: {status: committed}
+      bindings: [restaurant_id, date, time, party_size, customer_name, window_seat_requested]
+      argument_defaults: {window_seat_requested: false}

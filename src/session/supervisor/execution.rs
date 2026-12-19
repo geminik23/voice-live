@@ -18,14 +18,14 @@ impl Lane {
         }
     }
 
-    pub fn worker(&self, session: &VoiceSession) -> Worker {
+    pub fn worker(&self, session: &VoiceSession, timeout_ms: u64) -> Worker {
         Worker {
             agent: self.agent.clone(),
             reusable: self.reusable.clone(),
             tx: session.event_tx.clone(),
             meta: session.meta_factory.clone(),
             metrics: session.metrics.clone(),
-            timeout: Duration::from_millis(session.config.agents.task.timeout_ms),
+            timeout: Duration::from_millis(timeout_ms),
         }
     }
 }
