@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use browser_example::gateway::{AppState, build_router};
 use browser_example::reservation::{
-    ReservationPolicy, ReservationStore, speculative_tools, task_tools,
+    ReservationPolicy, ReservationStore, ReservationWorkHost, speculative_tools, task_tools,
 };
 use voice_live::{RuntimePolicies, VoiceRuntime, VoiceRuntimeConfig};
 
@@ -78,15 +78,26 @@ async fn main() -> anyhow::Result<()> {
     let language = config.tts.language.clone();
     let policies = RuntimePolicies::default()
         .with_task_tools(task_tools(Arc::clone(&store)))
-        .with_speculative_tools(speculative_tools(Arc::clone(&store)))
-        .with_session_policy(move |session, clock| {
+        .with_speculative_tools(speculative_tools(Arc::clone(&store)));
+    let policies = if config.agents.conversation.enabled {
+        policies.with_work_host(move |session, clock| {
+            Arc::new(ReservationWorkHost::new(
+                session,
+                clock,
+                store.clone(),
+                &language,
+            ))
+        })
+    } else {
+        policies.with_session_policy(move |session, clock| {
             Arc::new(ReservationPolicy::new(
                 session,
                 clock,
                 store.clone(),
                 &language,
             ))
-        });
+        })
+    };
     let runtime = VoiceRuntime::build_with_policies(config, None, policies).await?;
     let app = build_router(AppState::new(Arc::clone(&runtime), &web_dir));
 

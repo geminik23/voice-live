@@ -68,6 +68,7 @@ struct TurnMemory {
 }
 
 struct PendingTurn {
+    initial_state: Option<String>,
     savepoint: MemorySnapshot,
     finished: watch::Receiver<bool>,
     gate: OwnedMutexGuard<()>,
@@ -216,6 +217,8 @@ pub struct AiAgentsCognitiveAgent {
     hooks: Arc<VoiceAgentHooks>,
     turn_memory: Option<Arc<TurnMemory>>,
     actor_id: String,
+    managed: std::sync::atomic::AtomicBool,
+    isolated: std::sync::atomic::AtomicBool,
 }
 
 impl AiAgentsCognitiveAgent {
@@ -230,6 +233,8 @@ impl AiAgentsCognitiveAgent {
             runtime,
             hooks,
             turn_memory: None,
+            managed: false.into(),
+            isolated: false.into(),
         }
     }
 
@@ -248,6 +253,8 @@ impl AiAgentsCognitiveAgent {
             actor_id,
             runtime,
             hooks,
+            managed: false.into(),
+            isolated: false.into(),
             turn_memory: Some(Arc::new(TurnMemory {
                 memory,
                 gate: Arc::new(tokio::sync::Mutex::new(())),
@@ -339,6 +346,15 @@ impl CognitiveAgent for AiAgentsCognitiveAgent {
         // memory or context: neither the snapshot below nor the context write
         // acquires the framework's root gate.
         let admission = match &self.turn_memory {
+            Some(turn_memory) if self.managed.load(std::sync::atomic::Ordering::Acquire) => {
+                // A managed role must never take the legacy grace fallback into generated memory.
+                let gate = Arc::clone(&turn_memory.gate).try_lock_owned()?;
+                anyhow::ensure!(
+                    !self.isolated.load(std::sync::atomic::Ordering::Acquire),
+                    "isolated execution context"
+                );
+                Some((gate, turn_memory.memory.snapshot().await?))
+            }
             Some(turn_memory) => Some(turn_memory.admit().await?),
             None => None,
         };
@@ -363,6 +379,7 @@ impl CognitiveAgent for AiAgentsCognitiveAgent {
             turn_memory.pending.lock().insert(
                 task_id,
                 PendingTurn {
+                    initial_state: self.runtime.current_state(),
                     savepoint,
                     finished: finished_rx,
                     gate,
@@ -472,6 +489,9 @@ impl CognitiveAgent for AiAgentsCognitiveAgent {
     }
 
     fn resolve_turn(&self, task_id: TaskId, resolution: TurnResolution) {
+        if self.managed.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
         let Some(turn_memory) = &self.turn_memory else {
             return;
         };
@@ -485,6 +505,7 @@ impl CognitiveAgent for AiAgentsCognitiveAgent {
 
         tokio::spawn(async move {
             let PendingTurn {
+                initial_state: _,
                 savepoint,
                 mut finished,
                 gate,
@@ -512,6 +533,91 @@ impl CognitiveAgent for AiAgentsCognitiveAgent {
             // memory written here.
             drop(gate);
         });
+    }
+}
+
+#[async_trait]
+impl crate::session::work::WorkAgent for AiAgentsCognitiveAgent {
+    fn check_binding(
+        &self,
+        role: crate::session::work::Role,
+        policy: &Arc<crate::session::work::WorkPolicy>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.turn_memory.is_some()
+                && self
+                    .hooks
+                    .matches_work_policy(policy, role == crate::session::work::Role::Conversation),
+            "work roles require owned memory and matching policy hooks; conversation cannot bind tools"
+        );
+        anyhow::ensure!(
+            !self.managed.swap(true, std::sync::atomic::Ordering::AcqRel),
+            "agent already assigned"
+        );
+        Ok(())
+    }
+
+    async fn settle_execution(&self, id: TaskId, original: Option<&str>) -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering;
+        let memory = self
+            .turn_memory
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing role memory"))?;
+        let mut turn = memory
+            .pending
+            .lock()
+            .remove(&id)
+            .ok_or_else(|| anyhow::anyhow!("no registered execution"))?;
+        // Cancellation, teardown timeout and any failed edit leave the role quarantined.
+        self.isolated.store(true, Ordering::Release);
+        anyhow::ensure!(
+            wait_finished(&mut turn.finished).await,
+            "stream teardown unconfirmed"
+        );
+        let resolution = if let Some(text) = original {
+            let snapshot = memory.memory.snapshot().await?;
+            let mut messages = snapshot.messages.iter().rev();
+            anyhow::ensure!(
+                messages
+                    .next()
+                    .is_some_and(|m| matches!(m.role, Role::Assistant) && m.content == text),
+                "missing exact execution final"
+            );
+            let mut ambiguous = false;
+            loop {
+                let message = messages
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("missing user boundary"))?;
+                match message.role {
+                    Role::User => break,
+                    Role::Assistant => ambiguous = true,
+                    _ => (),
+                }
+            }
+            if ambiguous {
+                // There is no reliable marker for pre-transition drafts. Restore the whole exchange, never delete a guessed message.
+                // The successful workflow transition remains; only session-verified facts may re-enter through TurnContext.
+                TurnResolution::Discard
+            } else {
+                TurnResolution::Audible {
+                    final_text: text.into(),
+                    heard: crate::speech::ledger::render_heard_turn(&[]),
+                }
+            }
+        } else {
+            anyhow::ensure!(
+                self.runtime.current_state() == turn.initial_state,
+                "cancelled workflow changed state"
+            );
+            TurnResolution::Discard
+        };
+        let outcome = apply_resolution(&*memory.memory, turn.savepoint, &resolution).await?;
+        anyhow::ensure!(
+            outcome != ResolutionOutcome::FinalNotFound,
+            "execution final not found"
+        );
+        self.isolated.store(false, Ordering::Release);
+        Ok(())
     }
 }
 

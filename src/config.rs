@@ -588,6 +588,8 @@ impl Default for TurnControlConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentsConfig {
     #[serde(default)]
+    pub conversation: ConversationAgentConfig,
+    #[serde(default)]
     pub interaction: InteractionAgentConfig,
     #[serde(default)]
     pub task: TaskAgentConfig,
@@ -595,6 +597,30 @@ pub struct AgentsConfig {
     pub deep: DeepAgentConfig,
     #[serde(default)]
     pub speculative: SpeculativeConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConversationAgentConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    pub spec: Option<PathBuf>,
+    #[serde(default = "default_conversation_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+fn default_conversation_timeout_ms() -> u64 {
+    5000
+}
+
+impl Default for ConversationAgentConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            spec: None,
+            timeout_ms: default_conversation_timeout_ms(),
+        }
+    }
 }
 
 impl Default for AgentsConfig {
@@ -914,6 +940,7 @@ impl VoiceRuntimeConfig {
             }
         };
 
+        resolve(&mut self.agents.conversation.spec);
         resolve(&mut self.agents.interaction.spec);
         resolve(&mut self.agents.task.spec);
         resolve(&mut self.agents.deep.spec);
@@ -946,6 +973,32 @@ impl VoiceRuntimeConfig {
             anyhow::bail!("turn_control.soft_silence_ms must be below hard_silence_ms");
         }
 
+        let agents = &self.agents;
+        if agents.conversation.enabled {
+            anyhow::ensure!(
+                cfg!(feature = "framework"),
+                "conversation requires framework"
+            );
+            anyhow::ensure!(
+                agents.conversation.spec.is_some()
+                    && agents.task.spec.is_some()
+                    && agents.conversation.spec != agents.task.spec,
+                "conversation and task require separate specs"
+            );
+            anyhow::ensure!(
+                !agents.interaction.enabled
+                    && agents.interaction.spec.is_none()
+                    && !agents.deep.enabled
+                    && !agents.speculative.enabled,
+                "conversation owns interpretation and requires exclusive roles"
+            );
+            anyhow::ensure!(
+                agents.conversation.timeout_ms > 0
+                    && agents.task.timeout_ms > 0
+                    && agents.interaction.timeout_ms > 0,
+                "role deadlines must be positive"
+            );
+        }
         crate::semantics::text::validate_rules(&self.turn_control)?;
         crate::speech::render::ConfiguredRenderer::new(&self.speech.outcomes)?;
         if let Some(reply) = &self.speech.mock_reply {

@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes the runtime's actual architecture and current contracts.
+This document describes the runtime's actual architecture and current contracts. Unless stated otherwise, main-turn cancellation, question hints and playback-driven agent memory refer to default `VoiceRuntime` sessions and `VoiceSessionBuilder::new`. Direct hosts can instead select [independent work and execution lifetimes](#independent-work-and-execution-lifetimes) at construction.
 
 ## Overall structure
 
@@ -178,6 +178,45 @@ A partially failed synthesis is never marked synthesis-complete or Full. It inva
 ### Known limitation
 
 When a state transition regenerates a reply, ai-agents (as tested with 1.0.11) **first** stores stale pre-transition text as an assistant message. Because there is no message-kind marker to distinguish it from a tool-call decision, that text remains. Only the final reply is reconciled. A framework `MessageKind` would resolve this.
+
+## Independent work and execution lifetimes
+
+`VoiceSessionBuilder::for_work` uses the same supervisor, transcript boundaries, playback queue, claim gate and ledger. It accepts one host-managed logical request, not a general job queue. It does not change the default configuration or install a conversation model. See [host responsibilities](deployment.md#direct-work-sessions).
+
+| Lifetime | Owner and admission | Terminal boundary |
+|---|---|---|
+| Conversation | Each committed transcript has its own `TurnId`. A semantic proposal may both stop speech and revise the request. | The immediate stop targets the observed speech, not the transcript. A revised Final from the same utterance can still commit once. |
+| Logical work | A `WorkVersion` identifies the request and its condition revision. The host normalizes lookup and approval conditions separately, including absent values. | One effective lookup change replaces the attempt once. An unrelated question can change focus and revoke approval without cancelling the lookup. |
+| Execution | Each role has its own admission gate. An event must match the live task, original thought epoch, role owner and applicable work version before projection. | Transfer the reviewed result before resolving the registered execution once. Cancellation before registration needs no settlement. Cancellation does not reverse a write. |
+| Delivery | The original observation retains its owner, epoch and deadline. Each attempt gets fresh clause bindings and speech IDs. | Require full playback of all necessary clauses to open a work question. Only confirmed playback contributes to heard context. A late ACK cannot settle a successor. |
+
+An independent request while busy prompts a priority check rather than replacing the work. A correction candidate holds related output and revokes permission for a new write even after local VAD ends. A withdrawn candidate can release a valid result; silence or interpretation failure alone cannot confirm a correction. An explicit silence preference suppresses delivery until resumed. Stopping a spoken explanation, cancelling pending work, and asking to reverse an existing transaction are separate actions. The last requires a new authorized host operation, not a rollback.
+
+Only an answer to a current, unexpired, fully delivered question can make a write eligible. The host still authorizes the exact effect and supplies an operation key. After dispatch the effect is unknown until the host confirms or rejects it. `WorkPolicy::reconcile` consults the original key, independently of the live attempt; it never promotes a stale receipt to a new result. No automatic retries or durable backend recovery are provided.
+
+### Configured conversation and delivery
+
+The [opt-in mode](configuration.md#configured-conversation-and-work) uses the same work supervisor. Audio candidates get transient, single-flight floor assessments from the conversation provider without entering agent memory. Only the timing and interruption advice is used. Typed Finals skip this call. A committed turn starts one tool-free root turn with the original transcript. A validated proposal can carry a direct answer alongside a work change. A stop on a candidate does not consume the rest of the utterance. The host interprets structured intent and normalizes the lookup and approval dependencies; it does not wait for inference. Slots become usable only after commit and validated work updates.
+
+The conversation lane retains up to eight additional committed inputs. It does not merge them or cancel the preceding computation merely because another input committed. Overflow is counted, holds work and requests the configured failure notice where speech is allowed. Unclear interpretation cannot authorize a write. An intervening question can leave a suspended question reference in the brief, not a live approval. A competing request can replace the original only after an acknowledged priority question and an explicit valid selection; the held request keeps its own transcript.
+
+The supervisor projects the latest `WorkUpdate` from the admitted attempt, not from arbitrary model progress strings. Work identity, revision, task and epoch identify the origin. A start, first tool progress and terminal outcome have increasing phase numbers. A terminal can require input, confirm completion, fail or leave an effect unknown. Repeated or retired terminals cannot open a second delivery. This is an in-session projection, not a persistent event stream or a new wire protocol.
+
+A checked result can wait outside the speech queue while the user talks, a correction is unresolved, an answer is pending or silence was requested. The supervisor rechecks on events and idle ticks, including after playback settlement. It checks source, deadline and policy, then issues fresh clause bindings through the same claim gate. No synthetic user turn, model rewrite or repeated tool execution is needed. Interrupted or unacknowledged playback is not a success and does not automatically loop. Explicit replay requires the original, unexpired observation. Ending the session does not persist undelivered speech.
+
+### Approval scope and proposal admission
+
+Approval scope is narrower than lookup scope. A condition change invalidates open and deferred questions and disqualifies the running attempt from supplying another question, even if the old values return. A still-relevant lookup can finish without repeating the read. A stale question is rejected, not silently rebound to the newer approval conditions. A replacement confirmation must be reviewed against the current conditions.
+
+For configured roles, the supervisor checks the proposed frame, host-selected action, choice origin and optional reply before applying slot updates, switching work or changing the speech preference. A rejected priority response does not consume its prompt. A rejected side reply does not by itself hold a valid lookup; ambiguous changes still hold related work. Independent immediate interruption remains on the candidate path. The host must explicitly select `WorkAction::KeepCurrent` or `WorkAction::SwitchToPending` for a fully played, live choice. `Wait` cannot be promoted to a switch by model text.
+
+When a verified first delivery is still pending, a request to repeat the same evidence leaves that original responsible for delivery. It does not discard the result, duplicate speech, extend the deadline or invoke the business tool again. Playback reports, not successful proposal review, establish delivery.
+
+### Checked execution memory
+
+A role worker owns its stream through teardown and waits for the supervisor's resolution, not for playback. The next request on that role waits for verified settlement, not the legacy grace fallback. The framework adapter checks the exact Final and user boundary. It replaces an unambiguous Final with the undelivered marker; if earlier assistant messages in that exchange could be drafts, it restores the entire message savepoint rather than deleting guessed messages or splitting tool pairs. It retains successful workflow state. A cancelled execution with a changed state, missing Final, teardown timeout or failed edit isolates the role instead of admitting a successor into uncertain memory. Shutdown bounds the wait and counts aborted settlements as isolated.
+
+The session, not the role's generated memory, supplies a bounded `session_data` section of `TurnContext.brief`: recent committed inputs, confirmed hearing, work identity, source key, host-verified facts and delivery status. The user message remains the exact committed transcript. This is not arbitrary workflow reconstruction. The host must maintain any durable facts or operation keys, and the session must not treat the execution marker as playback history.
 
 ## Claim Gate
 

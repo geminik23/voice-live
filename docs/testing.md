@@ -80,6 +80,18 @@ cargo test --locked --test provider_contracts together_nemotron_korean_contract 
 
 Cartesia-specific commands follow below. Do not use a blanket `--ignored` command to check one provider: it selects unrelated paid contracts and does not arrange English TTS before English STT. On a fresh checkout the English STT fixture does not exist until the TTS contract succeeds; a stale local fixture is not the output of the current run.
 
+## Configured role integration
+
+Run from the project root with locked dependencies cached:
+
+```sh
+cargo test --locked --offline -p browser-example --test conversation
+```
+
+The test supplies mock model providers explicitly. Rust `--offline` alone does not prevent an application from calling a model. Both language configs go through `VoiceRuntime::create_session`, SDK YAML agents, bound demo tools, silent PCM and client playback reports. A ten-second virtual lookup stays live across two side questions. The harness checks the reviewed wording associated with fully acknowledged speech, not the audio quality. Compare the tool arguments after a revision, the two answers before completion and the result without a wake-up turn. The separate supervisor regression `completion_during_side_answer_waits_for_its_playback` moves completion into answer generation and playback. If an answer is missing, check the role provider calls, `voice_claim_rejected_total`, the task owner and playback reports separately. These checks are not evidence of spontaneous model behavior or live latency.
+
+For the cross-boundary cases, run `cargo test --locked --offline -p browser-example --test conversation merge_guard` and `cargo test --locked --offline --lib approval_scope_change_is_irreversible_for_old_questions_not_read_results`. Contrast a delayed confirmation with a plain result from the same read, a resumed question with an expired one, and an invalid or host-deferred selection with an explicit switch. The tests also check that a rejected reply cannot start a replacement and a muted repeat does not consume the original receipt.
+
 ## Conversation continuity and execution isolation
 
 Run these from the repository root with the locked dependencies already cached. No API keys, audio devices or paid services are needed. The last two commands require the default `framework` feature.
@@ -94,6 +106,10 @@ cargo test --locked --offline --lib settlement_tests
 - Compare the uninterrupted lookup with one or two questions. Both scripted answers can receive playback acknowledgements even though the first question cancelled the lookup. Check the original execution and each clause's confirmed text, not just the final list of words. Other cases separate stopping speech, changing a condition, withdrawing a candidate on stream reset, and a stop Partial followed by a corrected Final. The tests characterize current behavior; they do not provide background delegation or prove model comprehension.
 - `tests/framework_memory/continuity.rs` holds one mock provider inside a real SDK call while another runtime answers twice. A separate control tests serialization on one SDK instance. Withholding adapter resolution models delayed settlement, not an actual playback ACK. Inspect the next provider input as well as stored messages: reconciling the Final can leave a pre-transition draft, and restoring a memory snapshot is not a state-machine rollback. The concurrent lookup fixture reconstructs a brief from synthetic receipts; it is not a production recovery implementation.
 - `src/agent/settlement_tests.rs` injects pending turns at the adapter boundary to distinguish explicit teardown, dropped senders, silent senders, missing resolution and failed restore. Passing a timeout regression means the fallback was observed, not that the original reply was delivered or the memory is safe to reuse.
+
+The `tests::continuity` filter also includes `src/session/supervisor/tests/managed.rs`. Compare its direct work sessions with the unchanged single-main tests. The scripted host supplies decisions, not execution outcomes: follow the work revision, real worker start, original task and epoch, question playback, simulated host operation and each playback report. Cases include priority checks, missing filters, withdrawn corrections with VAD off, stale events, silence, repeated delivery, overlapping shutdown and failed settlement. The host authorization fixtures are not a real transaction service.
+
+With `framework`, `managed_framework.rs` drives the same supervisor with separate SDK runtimes, a bound read tool and offline models. Inspect the next provider input for verified facts, the source key and the absence of unplayed text. Compare counters `voice_execution_registered_total`, `voice_execution_resolution_total`, `voice_execution_settled_total` and `voice_execution_isolated_total`. Registration is a successful stream start; a settlement request is not proof of safe reuse. The tests do not establish live-model behavior, device latency or recovery of arbitrary workflows.
 
 ## Language-neutral policy and strict speech regressions
 

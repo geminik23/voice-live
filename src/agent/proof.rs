@@ -59,6 +59,18 @@ pub struct VoiceAgentHooks {
     bound: Mutex<HashSet<String>>,
 }
 impl VoiceAgentHooks {
+    pub(super) fn matches_work_policy(
+        &self,
+        policy: &Arc<crate::session::work::WorkPolicy>,
+        conversation: bool,
+    ) -> bool {
+        let expected: Arc<dyn crate::speech::policy::SessionPolicy> = policy.clone();
+        self.policy
+            .as_ref()
+            .is_some_and(|p| Arc::ptr_eq(p, &expected))
+            && (!conversation || self.bound.lock().is_empty())
+    }
+
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }

@@ -34,6 +34,9 @@ use crate::provider::ProviderSessionControl;
 use crate::semantics::extractor::SlotExtractor;
 use crate::session::VoiceSessionBuilder;
 use crate::session::deep_worker::DeepWorker;
+use crate::session::work::WorkHost;
+#[cfg(feature = "framework")]
+use crate::session::work::{Role, WorkAgent, WorkPolicy};
 use crate::speech::policy::SessionPolicy;
 use crate::tts::buffered::BufferedTtsAdapter;
 #[cfg(feature = "cartesia")]
@@ -83,8 +86,18 @@ impl Drop for SessionEntry {
 /// conversation memory and serializes root turns, so sharing one across
 /// WebSocket clients would leak transcripts between them and make concurrent
 /// sessions block each other.
+enum SessionAgents {
+    Single(Arc<dyn CognitiveAgent>),
+    #[cfg(feature = "framework")]
+    Pair {
+        task: Arc<dyn WorkAgent>,
+        conversation: Arc<dyn WorkAgent>,
+        policy: Arc<WorkPolicy>,
+    },
+}
+
 struct SessionBrains {
-    task_agent: Arc<dyn CognitiveAgent>,
+    agents: SessionAgents,
     speculative_agent: Option<Arc<dyn CognitiveAgent>>,
     interaction_brain: Arc<dyn InteractionBrain>,
     slot_extractor: Arc<dyn SlotExtractor>,
@@ -107,6 +120,11 @@ pub struct VoiceRuntime {
     sessions: Mutex<HashMap<crate::ids::SessionId, SessionEntry>>,
 }
 
+type WorkFactory =
+    dyn Fn(crate::SessionId, crate::clock::ClockRef) -> Arc<dyn WorkHost> + Send + Sync;
+#[cfg(feature = "framework")]
+type ModelFactory = dyn Fn(Role) -> Arc<dyn ai_agents::llm::LLMProvider> + Send + Sync;
+
 type PolicyFactory =
     dyn Fn(crate::ids::SessionId, crate::clock::ClockRef) -> Arc<dyn SessionPolicy> + Send + Sync;
 
@@ -121,6 +139,9 @@ pub struct RuntimePolicies {
     pub slot_extractor: Option<Arc<dyn Fn() -> Arc<dyn SlotExtractor> + Send + Sync>>,
     pub speech_renderer: Option<Arc<dyn crate::speech::render::SpeechRenderer>>,
     session_policy: Option<Arc<PolicyFactory>>,
+    work_host: Option<Arc<WorkFactory>>,
+    #[cfg(feature = "framework")]
+    role_models: Option<Arc<ModelFactory>>,
     /// Tools the framework task agent may call, bound per session through [`crate::agent::framework::VoiceAgentHooks`].
     /// The tool objects are shared by every session, so any backend state behind them is shared too.
     #[cfg(feature = "framework")]
@@ -131,6 +152,28 @@ pub struct RuntimePolicies {
 }
 
 impl RuntimePolicies {
+    /// Require a fresh business policy for each configured two-role session.
+    pub fn with_work_host(
+        mut self,
+        factory: impl Fn(crate::SessionId, crate::clock::ClockRef) -> Arc<dyn WorkHost>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.work_host = Some(Arc::new(factory));
+        self
+    }
+
+    /// Supply role-specific model providers instead of resolving model credentials from the specs.
+    #[cfg(feature = "framework")]
+    pub fn with_role_models(
+        mut self,
+        factory: impl Fn(Role) -> Arc<dyn ai_agents::llm::LLMProvider> + Send + Sync + 'static,
+    ) -> Self {
+        self.role_models = Some(Arc::new(factory));
+        self
+    }
+
     /// A per-session factory for the interaction brain, replacing the configured semantic brain.
     pub fn with_interaction_brain(
         mut self,
@@ -208,14 +251,31 @@ impl VoiceRuntime {
         providers: Option<SpeechProviders>,
         policies: RuntimePolicies,
     ) -> anyhow::Result<Arc<Self>> {
-        let mut runtime = match providers {
-            Some(providers) => Self::build_with_providers(config, providers).await?,
-            None => Self::build(config).await?,
-        };
-        Arc::get_mut(&mut runtime)
-            .expect("unpublished runtime")
-            .policies = policies;
-        Ok(runtime)
+        anyhow::ensure!(
+            config.agents.conversation.enabled == policies.work_host.is_some(),
+            "conversation and work host must be configured together"
+        );
+        #[cfg(feature = "framework")]
+        anyhow::ensure!(
+            policies.role_models.is_none() || config.agents.conversation.enabled,
+            "role models require conversation"
+        );
+        if config.agents.conversation.enabled {
+            anyhow::ensure!(
+                policies.session_policy.is_none()
+                    && policies.interaction_brain.is_none()
+                    && policies.slot_extractor.is_none()
+                    && policies.text_analyzer.is_none(),
+                "conversation conflicts with single-session or semantic overrides"
+            );
+        }
+        let config = Arc::new(config);
+        match providers {
+            Some(providers) => {
+                Self::assemble(config, providers.asr, providers.tts, true, policies).await
+            }
+            None => Self::built_in(config, policies).await,
+        }
     }
 
     /// Builds a runtime with the built-in speech providers named in the config and default policies.
@@ -225,6 +285,13 @@ impl VoiceRuntime {
 
     /// Like [`VoiceRuntime::build`], for a config the host already shares.
     pub async fn build_from_arc(config: Arc<VoiceRuntimeConfig>) -> anyhow::Result<Arc<Self>> {
+        Self::built_in(config, RuntimePolicies::default()).await
+    }
+
+    async fn built_in(
+        config: Arc<VoiceRuntimeConfig>,
+        policies: RuntimePolicies,
+    ) -> anyhow::Result<Arc<Self>> {
         // Built-in network providers get the configured language verbatim; there is no default language to fall back on.
         if matches!(config.asr.provider.as_str(), "together" | "cartesia") {
             anyhow::ensure!(
@@ -278,7 +345,7 @@ impl VoiceRuntime {
             }
         };
 
-        Self::assemble(config, asr, raw_tts, false).await
+        Self::assemble(config, asr, raw_tts, false, policies).await
     }
 
     /// Builds a runtime around externally supplied speech providers.
@@ -316,7 +383,14 @@ impl VoiceRuntime {
         config: Arc<VoiceRuntimeConfig>,
         providers: SpeechProviders,
     ) -> anyhow::Result<Arc<Self>> {
-        Self::assemble(config, providers.asr, providers.tts, true).await
+        Self::assemble(
+            config,
+            providers.asr,
+            providers.tts,
+            true,
+            RuntimePolicies::default(),
+        )
+        .await
     }
 
     /// Common assembly for the built-in and injected provider paths.
@@ -325,8 +399,13 @@ impl VoiceRuntime {
         asr: Arc<dyn StreamingAsr>,
         raw_tts: Arc<dyn StreamingTts>,
         injected: bool,
+        policies: RuntimePolicies,
     ) -> anyhow::Result<Arc<Self>> {
         config.validate()?;
+        anyhow::ensure!(
+            !config.agents.conversation.enabled || policies.work_host.is_some(),
+            "conversation requires a work host"
+        );
         let brains = BrainProvider::resolve(&config, injected).await?;
         if !asr.supports_duplex() {
             anyhow::bail!("the asr provider does not support duplex sessions");
@@ -370,7 +449,7 @@ impl VoiceRuntime {
             asr,
             tts,
             brains,
-            policies: RuntimePolicies::default(),
+            policies,
             metrics: Metrics::new(),
             sessions: Mutex::new(HashMap::new()),
             config,
@@ -426,7 +505,22 @@ impl VoiceRuntime {
             .session_policy
             .as_ref()
             .map(|make| make(session_id, clock.clone()));
-        let brains = self.brains.create(&self.policies, policy.clone()).await?;
+        let brains = if self.config.agents.conversation.enabled {
+            #[cfg(feature = "framework")]
+            {
+                let factory = self
+                    .policies
+                    .work_host
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("conversation requires a work host"))?;
+                let work = WorkPolicy::new(factory(session_id, clock.clone()));
+                build_role_pair(&self.config, &self.policies, work)?
+            }
+            #[cfg(not(feature = "framework"))]
+            anyhow::bail!("conversation requires framework")
+        } else {
+            self.brains.create(&self.policies, policy.clone()).await?
+        };
         let meta_factory: Arc<dyn crate::meta::MetaFactory> =
             Arc::new(ClockMetaFactory::new(Arc::clone(&clock)));
 
@@ -465,12 +559,24 @@ impl VoiceRuntime {
         let semantic_mode = self.policies.text_analyzer.is_none()
             && (interaction_brain.supports_semantics()
                 || (self.config.agents.interaction.enabled && interaction_brain.is_noop()));
-        let mut builder = VoiceSessionBuilder::new(
-            Arc::clone(&self.config),
-            playback,
-            Arc::clone(&self.tts),
-            brains.task_agent,
-        )
+        let mut builder = match brains.agents {
+            #[cfg(feature = "framework")]
+            SessionAgents::Pair {
+                task,
+                conversation,
+                policy,
+            } => VoiceSessionBuilder::for_work(
+                self.config.clone(),
+                playback,
+                self.tts.clone(),
+                task,
+                conversation,
+                policy,
+            ),
+            SessionAgents::Single(task) => {
+                VoiceSessionBuilder::new(self.config.clone(), playback, self.tts.clone(), task)
+            }
+        }
         .with_session_id(session_id)
         .with_clock(clock)
         .with_interaction_brain(interaction_brain)
@@ -716,6 +822,13 @@ impl BrainProvider {
             anyhow::bail!("an injected task spec requires the framework feature");
         }
         #[cfg(feature = "framework")]
+        if config.agents.conversation.enabled {
+            return Ok(Self {
+                config: config.clone(),
+                mode: BrainMode::Framework,
+            });
+        }
+        #[cfg(feature = "framework")]
         if let Some(spec) = &config.agents.task.spec {
             // Probe the spec so a bad YAML or a missing LLM key is reported at
             // startup rather than on a client's first frame. Development
@@ -752,9 +865,9 @@ impl BrainProvider {
         let _ = (policies, policy);
         match &self.mode {
             BrainMode::Mock => Ok(SessionBrains {
-                task_agent: Arc::new(FakeAgent::finalizing(
+                agents: SessionAgents::Single(Arc::new(FakeAgent::finalizing(
                     self.config.speech.mock_reply.clone().unwrap_or_default(),
-                )),
+                ))),
                 speculative_agent: None,
                 interaction_brain: configured_semantic_brain(&self.config),
                 slot_extractor: crate::semantics::extractor::configured_fallback(
@@ -817,6 +930,134 @@ fn configured_semantic_brain(config: &VoiceRuntimeConfig) -> Arc<dyn Interaction
 #[cfg(feature = "framework")]
 fn uses_only_development_providers(config: &VoiceRuntimeConfig) -> bool {
     matches!(config.asr.provider.as_str(), "mock" | "inject") && config.tts.provider == "mock"
+}
+
+#[cfg(feature = "framework")]
+fn build_role_pair(
+    config: &VoiceRuntimeConfig,
+    policies: &RuntimePolicies,
+    policy: Arc<WorkPolicy>,
+) -> anyhow::Result<SessionBrains> {
+    use crate::agent::framework::{
+        AiAgentsCognitiveAgent, RuntimeSemanticBrain, VoiceAgentHooks, conversation_memory_for_spec,
+    };
+    use ai_agents::agent::AgentBuilder;
+    use ai_agents::hooks::AgentHooks;
+    use anyhow::ensure;
+
+    let build =
+        |role: Role, path: &std::path::Path| -> anyhow::Result<Arc<AiAgentsCognitiveAgent>> {
+            let raw = std::fs::read_to_string(path)?;
+            let spec: serde_yaml::Value = serde_yaml::from_str(&raw)?;
+            let map = spec
+                .as_mapping()
+                .ok_or_else(|| anyhow::anyhow!("expected a role mapping"))?;
+            // Only bind explicit host tools. Do not start SDK extensions or restore arbitrary workflows.
+            for key in map.keys() {
+                ensure!(
+                    matches!(
+                        key.as_str(),
+                        Some(
+                            "name"
+                                | "version"
+                                | "description"
+                                | "context"
+                                | "system_prompt"
+                                | "tools"
+                                | "memory"
+                                | "streaming"
+                                | "llms"
+                                | "llm"
+                        )
+                    ),
+                    "unsupported role field: {key:?}"
+                );
+            }
+            let context = &spec["context"]["voice"];
+            ensure!(
+                context["type"].as_str() == Some("runtime")
+                    && context["required"].as_bool() == Some(true)
+                    && context.get("default").is_none()
+                    && spec["system_prompt"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("{{ context.voice.brief }}")),
+                "roles must require and render voice context"
+            );
+            ensure!(
+                spec.get("memory")
+                    .is_none_or(|m| m["type"].as_str() == Some("in-memory")),
+                "unsupported role memory"
+            );
+            let tools: Vec<String> = spec
+                .get("tools")
+                .map(|v| serde_yaml::from_value(v.clone()))
+                .transpose()?
+                .unwrap_or_default();
+            ensure!(
+                role == Role::Work || tools.is_empty(),
+                "conversation cannot have tools"
+            );
+            let hooks = VoiceAgentHooks::with_session_policy(policy.clone());
+            let memory = conversation_memory_for_spec(path)?;
+            let mut builder = AgentBuilder::from_yaml(&raw)?
+                .memory(memory.clone())
+                .hooks(hooks.clone() as Arc<dyn AgentHooks>);
+            builder = match &policies.role_models {
+                Some(make) => builder.llm(make(role)),
+                None => builder.auto_configure_llms()?,
+            };
+            let mut seen = std::collections::HashSet::new();
+            for name in tools {
+                ensure!(
+                    config.tools.effects.contains_key(&name) && seen.insert(name.clone()),
+                    "duplicate or undeclared task tool: {name}"
+                );
+                let mut selected = policies.task_tools.iter().filter(|tool| tool.id() == name);
+                let tool = selected
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("missing task tool: {name}"))?;
+                ensure!(selected.next().is_none(), "ambiguous task tool: {name}");
+                ensure!(
+                    config.tools.effects[&name] != crate::config::ToolEffect::PureRead
+                        || tool.safety_metadata().read_only,
+                    "write tool declared as read: {name}"
+                );
+                builder = builder.tool(hooks.bind_tool(tool.clone()));
+            }
+            let agent = Arc::new(builder.build()?);
+            agent.llm_registry().default()?;
+            Ok(Arc::new(AiAgentsCognitiveAgent::with_turn_memory(
+                agent, hooks, memory,
+            )))
+        };
+    let conversation = build(
+        Role::Conversation,
+        config
+            .agents
+            .conversation
+            .spec
+            .as_deref()
+            .expect("validated"),
+    )?;
+    let task = build(
+        Role::Work,
+        config.agents.task.spec.as_deref().expect("validated"),
+    )?;
+    let provider = conversation.runtime().llm_registry().default()?;
+    Ok(SessionBrains {
+        agents: SessionAgents::Pair {
+            task,
+            conversation,
+            policy,
+        },
+        interaction_brain: Arc::new(RuntimeSemanticBrain::new(
+            provider,
+            "Assess only this transient speech candidate. No business decisions.".into(),
+        )),
+        slot_extractor: crate::semantics::extractor::configured_fallback(&config.turn_control),
+        speculative_agent: None,
+        deep_worker: None,
+    })
 }
 
 #[cfg(feature = "framework")]
@@ -893,7 +1134,7 @@ async fn build_framework_brains(
     };
 
     Ok(SessionBrains {
-        task_agent,
+        agents: SessionAgents::Single(task_agent),
         speculative_agent,
         interaction_brain,
         slot_extractor,

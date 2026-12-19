@@ -1,3 +1,7 @@
+mod execution;
+mod work;
+
+use crate::session::work::WorkAction;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
@@ -112,6 +116,7 @@ struct DeferredTurn {
 
 #[derive(Clone, PartialEq, Eq)]
 struct SemanticKey {
+    target: Option<SpeechId>,
     candidate: String,
     heard_assistant: String,
     asked_question: bool,
@@ -156,6 +161,7 @@ struct SlotExtractionResult {
 }
 
 pub struct VoiceSession {
+    managed: Option<work::Managed>,
     pub session_id: crate::ids::SessionId,
     pub state: SessionView,
     pub config: Arc<VoiceRuntimeConfig>,
@@ -302,6 +308,7 @@ impl VoiceSessionHandle {
 }
 
 pub struct VoiceSessionBuilder {
+    managed: Option<work::Managed>,
     pub session_id: Option<crate::ids::SessionId>,
     pub config: Arc<VoiceRuntimeConfig>,
     pub clock: ClockRef,
@@ -332,6 +339,7 @@ impl VoiceSessionBuilder {
         let clock: ClockRef = Arc::new(TokioClock::new());
         let slot_extractor = crate::semantics::extractor::configured_fallback(&config.turn_control);
         Self {
+            managed: None,
             session_id: None,
             config,
             clock: Arc::clone(&clock),
@@ -426,8 +434,12 @@ impl VoiceSessionBuilder {
         self.try_build().expect("invalid session configuration")
     }
 
-    pub fn try_build(self) -> Result<(VoiceSession, VoiceSessionHandle)> {
+    pub fn try_build(mut self) -> Result<(VoiceSession, VoiceSessionHandle)> {
         self.config.validate()?;
+        anyhow::ensure!(
+            !self.config.agents.conversation.enabled || self.managed.is_some(),
+            "conversation requires work assembly"
+        );
         let session_id = self.session_id.unwrap_or_default();
         let (event_tx, event_rx) = mpsc::channel::<VoiceEvent>(1024);
         let (semantic_tx, semantic_rx) = mpsc::channel::<SemanticResult>(1);
@@ -438,6 +450,16 @@ impl VoiceSessionBuilder {
         let semantic_mode = self.text_analyzer.is_none()
             && (self.interaction_brain.supports_semantics()
                 || (self.config.agents.interaction.enabled && self.interaction_brain.is_noop()));
+        if let Some(managed) = &self.managed {
+            anyhow::ensure!(
+                semantic_mode
+                    && self.interaction_brain.supports_semantics()
+                    && self.session_policy.is_none(),
+                "work sessions require semantic proposals and their own policy"
+            );
+            managed.validate(session_id, self.clock.clone(), &self.config)?;
+            self.session_policy = Some(managed.policy.clone());
+        }
         let (speech_tx, speech_rx) = mpsc::channel::<(SpeechAct, CancellationToken)>(64);
         let tts_registry = Arc::new(TtsCancellationRegistry::default());
 
@@ -486,6 +508,7 @@ impl VoiceSessionBuilder {
         ));
 
         let session = VoiceSession {
+            managed: self.managed,
             session_id,
             state: SessionView::new(session_id),
             config: self.config,
@@ -741,10 +764,27 @@ impl VoiceSession {
             }
         }
         if self.should_apply_projection(&event) {
+            let previous = self.state.task;
             self.state.apply(&event);
+            if self.managed.is_some()
+                && matches!(&event, VoiceEvent::AgentFinal{task_id,..} | VoiceEvent::AgentFailed{task_id,..} if Some(*task_id) != self.state.active_task_id)
+            {
+                self.state.task = previous;
+            }
         }
 
         match event {
+            VoiceEvent::AgentStarted {
+                task_id,
+                thought_epoch,
+                ..
+            } => {
+                if self.is_task_result_current(task_id, thought_epoch)
+                    && let Some(m) = &mut self.managed
+                {
+                    m.note_started(task_id);
+                }
+            }
             VoiceEvent::LocalSpeechStarted { .. } => {
                 self.semantic_activity = self.semantic_activity.wrapping_add(1);
                 if self.semantic_mode {
@@ -977,6 +1017,11 @@ impl VoiceSession {
 
             VoiceEvent::AsrStreamReset { .. } => {
                 self.on_asr_stream_reset().await?;
+                if self.turn_buffer.is_empty()
+                    && let Some(m) = &self.managed
+                {
+                    m.release_candidate();
+                }
             }
 
             VoiceEvent::SemanticFrameUpdated {
@@ -1121,7 +1166,9 @@ impl VoiceSession {
                 let question = self.speech_questions.remove(&speech_id);
                 self.settle_speech_record(speech_id);
                 self.audible_ledger.mark_completed(speech_id);
-                if let Some(question) = question {
+                if let Some(question) = question
+                    && self.managed.is_none()
+                {
                     self.state.assistant_asked_question = true;
                     self.state.expected_answer_type = Some(question);
                 }
@@ -1808,6 +1855,7 @@ impl VoiceSession {
             snapshot.heard_assistant = self.heard_semantic_context();
         }
         let key = SemanticKey {
+            target: self.managed.as_ref().and(self.state.active_speech_id),
             candidate: snapshot.turn_candidate.clone(),
             heard_assistant: snapshot.heard_assistant.clone(),
             asked_question: snapshot.agent_asked_question,
@@ -1828,6 +1876,12 @@ impl VoiceSession {
     }
 
     fn maybe_spawn_semantic(&mut self) {
+        if self.config.agents.conversation.enabled
+            && matches!(self.semantic_origin, Some((AsrSource::Injection, _)))
+        {
+            // Typed input is already final. Do not run an extra provider request before the role turn.
+            return;
+        }
         if self.semantic_in_flight {
             return;
         }
@@ -1934,6 +1988,9 @@ impl VoiceSession {
             return Ok(());
         }
         let origin = (key.generation, key.origin);
+        if self.managed.is_some() {
+            return self.stop_managed(key).await;
+        }
         if self.semantic_stop_seen == Some(origin) {
             return Ok(());
         }
@@ -1972,17 +2029,27 @@ impl VoiceSession {
         let Some((current, _, _)) = self.semantic_snapshot() else {
             return Ok(());
         };
-        if current != result.key {
+        if current != result.key && !self.stop_rebased(&result.key, &current) {
             self.metrics.inc("voice_stale_semantic_result_total");
             return Ok(());
         }
-        let assessment = result.assessment.filter(SemanticAssessment::valid);
+        let mut assessment = result.assessment.filter(SemanticAssessment::valid);
+        if self.config.agents.conversation.enabled
+            && let Some(a) = &mut assessment
+        {
+            // Candidate requests are transient floor advice, not committed business input.
+            a.intent = None;
+            a.negated = false;
+            a.updates.clear();
+        }
         if assessment.is_none() && result.host_updates.is_none() {
             return Ok(());
         }
         if assessment.as_ref().is_some_and(|value| value.stop) {
             self.apply_semantic_stop(&result.key).await?;
-            return Ok(());
+            if self.managed.is_none() {
+                return Ok(());
+            }
         }
         let overlapping = result.key.floor == crate::interaction::FloorState::OverlapProbe;
         let proposed = match result.host_updates {
@@ -2052,7 +2119,8 @@ impl VoiceSession {
             });
         self.semantic_pending_updates = None;
         let defer_updates = !updates.is_empty()
-            && (overlapping
+            && (self.managed.is_some()
+                || overlapping
                 || self
                     .active_tasks
                     .values()
@@ -2757,7 +2825,9 @@ impl VoiceSession {
     }
 
     fn invalidate_tasks_for_slots(&mut self, changed_slots: &[SlotName]) {
-        if let Some(policy) = &self.session_policy {
+        if let Some(m) = &mut self.managed {
+            m.conditions_changed(&self.state.semantic_frame);
+        } else if let Some(policy) = &self.session_policy {
             policy.invalidate();
             self.retained = None;
         }
@@ -2816,6 +2886,23 @@ impl VoiceSession {
             .semantic_pending_updates
             .take()
             .filter(|(key, _, _)| Some(key) == current_key.as_ref());
+        let decision = self
+            .managed
+            .as_ref()
+            .filter(|_| !self.config.agents.conversation.enabled)
+            .map(|m| {
+                let assessment = self
+                    .semantic_observation
+                    .as_ref()
+                    .filter(|(k, _)| Some(k) == current_key.as_ref())
+                    .map(|(_, a)| a);
+                m.decide(
+                    pending.is_some(),
+                    assessment,
+                    &self.state.semantic_frame,
+                    self.monotonic_us(),
+                )
+            });
         let sealed_source = self.transcript.current_utterance();
         let sealed = self.transcript.seal_current();
         let sealed_audio = !sealed.trim().is_empty();
@@ -2838,9 +2925,19 @@ impl VoiceSession {
         if transcript.trim().is_empty() {
             return Ok(());
         }
-        if let Some((_, updates, provenance)) = pending {
-            self.settle_previous_turns().await?;
-            self.apply_slot_updates(updates, provenance).await?;
+        if let Some((_, updates, provenance)) =
+            pending.filter(|_| !self.config.agents.conversation.enabled)
+        {
+            match decision.map(|d| d.action) {
+                None => {
+                    self.settle_previous_turns().await?;
+                    self.apply_slot_updates(updates, provenance).await?;
+                }
+                Some(WorkAction::Revise(_) | WorkAction::Delegate) => {
+                    self.apply_slot_updates(updates, provenance).await?
+                }
+                _ => (),
+            }
         }
 
         // The committed turn promotes the candidates that fed it, even when
@@ -2875,8 +2972,26 @@ impl VoiceSession {
             transcript: transcript.clone(),
         };
         self.forward_trace(&event).await;
+        let previous_task = self.state.task;
         self.state.apply(&event);
-        self.start_main_task(turn_id, transcript, revision).await?;
+        if self.config.agents.conversation.enabled {
+            self.state.task = previous_task;
+            self.admit_conversation(turn_id, transcript, revision)
+                .await?;
+        } else if let Some(decision) = decision {
+            // A conversation commit is not a work transition.
+            self.state.task = previous_task;
+            self.commit_managed(
+                turn_id,
+                transcript,
+                revision,
+                decision,
+                self.state.semantic_frame.clone(),
+            )
+            .await?;
+        } else {
+            self.start_main_task(turn_id, transcript, revision).await?;
+        }
         if self.semantic_mode {
             let changed =
                 self.state.semantic_frame.negated || self.state.semantic_frame.intent.is_some();
@@ -3013,6 +3128,9 @@ impl VoiceSession {
     /// Consuming the record once means a duplicated acknowledgement can
     /// never start it twice.
     async fn maybe_release_deferred(&mut self) -> Result<()> {
+        if self.managed.is_some() {
+            return self.release_managed().await;
+        }
         if self.deferred_turn.is_none() {
             return Ok(());
         }
@@ -3056,8 +3174,10 @@ impl VoiceSession {
 
                 match task.kind {
                     ActiveTaskKind::MainTurn => {
-                        self.state.active_task_id == Some(task_id)
-                            && !task.cancellation.is_cancelled()
+                        self.managed.as_ref().map_or_else(
+                            || self.state.active_task_id == Some(task_id),
+                            |m| m.current(task_id, thought_epoch),
+                        ) && !task.cancellation.is_cancelled()
                     }
                     ActiveTaskKind::SpeculativeRead | ActiveTaskKind::DeepWorker => {
                         !task.cancellation.is_cancelled()
@@ -3081,7 +3201,12 @@ impl VoiceSession {
         }
 
         // A new main invocation supersedes this single-result cache even if it later fails.
-        if self.state.active_task_id == Some(task_id) {
+        if let Some(m) = &mut self.managed {
+            m.note_progress(task_id);
+            if !m.permits_progress() {
+                return Ok(());
+            }
+        } else if self.state.active_task_id == Some(task_id) {
             self.retained = None;
         }
         self.state.task = crate::interaction::TaskState::ExecutingTool;
@@ -3202,15 +3327,20 @@ impl VoiceSession {
         task_id: TaskId,
         proposal: &str,
         proofs: &[InvocationProof],
+        proposed_frame: Option<&SemanticFrame>,
     ) -> Result<(RenderedReply, Option<u64>)> {
         let now = self.monotonic_us();
-        let prior = self
-            .retained
-            .as_ref()
-            .filter(|record| now < record.expires_at_us);
+        let frame = proposed_frame.unwrap_or(&self.state.semantic_frame);
+        let prior = self.retained.as_ref().filter(|record| {
+            now < record.expires_at_us
+                && self
+                    .managed
+                    .as_ref()
+                    .is_none_or(|m| m.prior_allowed(task_id))
+        });
         let (reply, source, mut deadline) = if let Some(policy) = &self.session_policy {
             anyhow::ensure!(
-                proposal.len() <= 16_384 && policy.current(task_id),
+                proposal.len() <= 16_384 && (self.managed.is_some() || policy.current(task_id)),
                 "stale or oversized proposal"
             );
             let checked = policy.review(ReplyEvidence {
@@ -3218,7 +3348,7 @@ impl VoiceSession {
                 proposal,
                 current: proofs,
                 previous: prior,
-                frame: &self.state.semantic_frame,
+                frame,
                 renderer: self.speech_renderer.as_ref(),
             })?;
             anyhow::ensure!(checked.expires_at_us > now, "expired reply");
@@ -3236,34 +3366,34 @@ impl VoiceSession {
                 && reply.class != ClaimClass::Process,
             "invalid reply"
         );
-        let selected =
-            match &source {
-                ReplySource::Previous => {
-                    let record = prior.ok_or_else(|| anyhow::anyhow!("no retained record"))?;
-                    anyhow::ensure!(
-                        proofs.is_empty() && reply.records.len() == 1,
-                        "ambiguous previous result"
-                    );
-                    deadline = deadline.map(|d| d.min(record.expires_at_us));
-                    std::slice::from_ref(&record.proof)
-                }
-                ReplySource::CommittedSlot(name) => {
-                    anyhow::ensure!(
-                        proofs.is_empty()
-                            && reply.records.is_empty()
-                            && reply.class == ClaimClass::Factual
-                            && self.state.semantic_frame.slots.get(name).is_some_and(
-                                |slot| matches!(
-                                    slot.status,
-                                    crate::semantics::SemanticValueStatus::Committed
-                                )
-                            ),
-                        "missing committed slot"
-                    );
-                    return Ok((reply, deadline));
-                }
-                ReplySource::Current => proofs,
-            };
+        if let Some(m) = &self.managed {
+            m.validate_reply(task_id, &reply, &source)?;
+        }
+        let selected = match &source {
+            ReplySource::Previous => {
+                let record = prior.ok_or_else(|| anyhow::anyhow!("no retained record"))?;
+                anyhow::ensure!(
+                    proofs.is_empty() && reply.records.len() == 1,
+                    "ambiguous previous result"
+                );
+                deadline = deadline.map(|d| d.min(record.expires_at_us));
+                std::slice::from_ref(&record.proof)
+            }
+            ReplySource::CommittedSlot(name) => {
+                anyhow::ensure!(
+                    proofs.is_empty()
+                        && reply.records.is_empty()
+                        && reply.class == ClaimClass::Factual
+                        && frame.slots.get(name).is_some_and(|slot| matches!(
+                            slot.status,
+                            crate::semantics::SemanticValueStatus::Committed
+                        )),
+                    "missing committed slot"
+                );
+                return Ok((reply, deadline));
+            }
+            ReplySource::Current => proofs,
+        };
         let factual = matches!(reply.class, ClaimClass::Factual | ClaimClass::Transactional);
         anyhow::ensure!(
             (!factual || !reply.records.is_empty())
@@ -3303,11 +3433,62 @@ impl VoiceSession {
             // The reply may still say the write succeeded, in any language; nothing in the turn can check it, so none of it is spoken.
             Err(anyhow::anyhow!("unconfirmed write in this turn"))
         } else {
-            self.review_reply(task_id, &original, &proofs)
+            self.review_reply(task_id, &original, &proofs, None)
         };
+        if let Some(m) = &mut self.managed {
+            if self.state.active_task_id == Some(task_id)
+                && self.retained.as_ref().is_some_and(|r| r.task_id != task_id)
+            {
+                self.retained = None;
+            }
+            m.note_terminal(task_id, rendered.as_ref().ok());
+            m.accept_result(task_id, rendered.is_ok());
+            m.finish(task_id, Some(original.clone()));
+        }
         self.active_tasks.remove(&task_id);
-        let mut spoken = Vec::new();
         let rejected = rendered.is_err();
+        match rendered {
+            Ok((reply, Some(deadline)))
+                if self
+                    .managed
+                    .as_ref()
+                    .is_some_and(|m| m.should_defer_result(task_id, &self.turn_speech)) =>
+            {
+                self.state
+                    .evidence
+                    .remove(&format!("agent_final:{task_id}"));
+                self.managed
+                    .as_mut()
+                    .unwrap()
+                    .defer_result(task_id, original, reply, deadline);
+            }
+            other => self.queue_reviewed(task_id, original, other).await?,
+        }
+        if self.managed.is_none() || self.state.active_task_id == Some(task_id) {
+            self.state.task = if self.managed.is_some() && rejected {
+                crate::interaction::TaskState::Cancelled
+            } else {
+                crate::interaction::TaskState::Completed
+            };
+            if self.managed.is_some() {
+                self.state.active_task_id = None;
+            }
+        }
+        if rejected {
+            // The turn keeps its tool history and records the reply as undelivered; the user hears the configured failure text instead of silence.
+            self.metrics.inc("voice_claim_rejected_total");
+            self.speak_failure_text().await?;
+        }
+        Ok(())
+    }
+
+    async fn queue_reviewed(
+        &mut self,
+        task_id: TaskId,
+        original: String,
+        rendered: Result<(RenderedReply, Option<u64>)>,
+    ) -> Result<()> {
+        let mut spoken = Vec::new();
         if let Ok((
             RenderedReply {
                 text,
@@ -3356,7 +3537,16 @@ impl VoiceSession {
                 if index + 1 == count
                     && let Some(question) = question
                 {
-                    self.speech_questions.insert(id, question);
+                    if let Some(m) = &mut self.managed {
+                        m.mark_question(
+                            task_id,
+                            id,
+                            question,
+                            expires_at_monotonic_us.unwrap_or(0),
+                        );
+                    } else {
+                        self.speech_questions.insert(id, question);
+                    }
                 }
                 if self.authorize_and_enqueue(act, Some(task_id)).await? {
                     self.audible_ledger.hold(id);
@@ -3374,12 +3564,6 @@ impl VoiceSession {
                 clauses: spoken,
             },
         );
-        self.state.task = crate::interaction::TaskState::Completed;
-        if rejected {
-            // The turn keeps its tool history and records the reply as undelivered; the user hears the configured failure text instead of silence.
-            self.metrics.inc("voice_claim_rejected_total");
-            self.speak_failure_text().await?;
-        }
         Ok(())
     }
 
@@ -3501,6 +3685,9 @@ impl VoiceSession {
             }
         }
 
+        if self.is_conversation_proposal(task_id) {
+            return self.on_conversation_proposal(task_id, text).await;
+        }
         self.on_strict_final(task_id, text).await
     }
 
@@ -3528,6 +3715,10 @@ impl VoiceSession {
         // The failed turn may have left a user message with no reply. Roll it
         // back: the user is asked to repeat, and memory stays well paired.
         if kind == Some(ActiveTaskKind::MainTurn) {
+            self.note_failure(task_id);
+            if self.managed.is_some() && self.state.active_task_id == Some(task_id) {
+                self.state.active_task_id = None;
+            }
             self.resolve_turn(task_id, TurnResolution::Discard);
         }
 
@@ -3547,7 +3738,11 @@ impl VoiceSession {
     ) -> Result<bool> {
         let now_us = self.monotonic_us();
 
+        if self.managed.as_ref().is_some_and(|m| m.silent()) {
+            return Ok(false);
+        }
         if let (Some(policy), Some(task)) = (&self.session_policy, owner)
+            && self.managed.as_ref().is_none_or(|m| !m.holds(task))
             && !policy.current(task)
         {
             return Ok(false);
@@ -3622,7 +3817,7 @@ impl VoiceSession {
         {
             return Ok(());
         }
-        if self.deferred_turn.is_some() {
+        if self.deferred_turn.is_some() || self.managed.as_ref().is_some_and(|m| m.has_deferred()) {
             return Ok(());
         }
         if matches!(
@@ -3636,7 +3831,12 @@ impl VoiceSession {
             return Ok(());
         }
 
-        while let Some(act) = self.pending_speech.pop_front() {
+        while let Some(index) = self.pending_speech.iter().position(|act| {
+            self.managed.as_ref().is_none_or(|m| {
+                !m.silent() && !self.act_owner.get(&act.id).is_some_and(|id| m.holds(*id))
+            })
+        }) {
+            let act = self.pending_speech.remove(index).expect("queued act");
             if let (Some(policy), Some(owner)) = (&self.session_policy, self.act_owner.get(&act.id))
                 && !policy.current(*owner)
             {
@@ -3965,6 +4165,9 @@ impl VoiceSession {
         self.semantic_overlap_pending = false;
         self.state.current_hypothesis.clear();
         self.transcript.clear();
+        if let Some(m) = &self.managed {
+            m.release_candidate();
+        }
         if playing {
             self.resume_after_backchannel().await?;
         } else {
@@ -4062,6 +4265,9 @@ impl VoiceSession {
             }
         }
         if candidate.trim().is_empty() {
+            if let Some(m) = &self.managed {
+                m.release_candidate();
+            }
             return Ok(false);
         }
         if silence_ms >= self.config.turn_control.hard_silence_ms {
@@ -4102,6 +4308,21 @@ impl VoiceSession {
 
     async fn on_control_tick(&mut self) -> Result<()> {
         let now_us = self.monotonic_us();
+        if self.managed.is_some() {
+            self.pending_speech.retain(|act| {
+                act.expires_at_monotonic_us
+                    .is_none_or(|expiry| now_us < expiry)
+            });
+            self.act_owner
+                .retain(|id, _| self.pending_speech.iter().any(|act| act.id == *id));
+            if self
+                .retained
+                .as_ref()
+                .is_some_and(|r| now_us >= r.expires_at_us)
+            {
+                self.retained = None;
+            }
+        }
         if self
             .slot_extraction_running
             .is_some_and(|(_, deadline)| now_us >= deadline)
@@ -4342,6 +4563,9 @@ impl VoiceSession {
     // agent can replace the reply with what was heard, or drop the turn.
 
     fn resolve_turn(&mut self, task_id: TaskId, resolution: TurnResolution) {
+        if let Some(m) = &mut self.managed {
+            m.finish(task_id, None);
+        }
         if matches!(resolution, TurnResolution::Discard)
             && let Some(policy) = &self.session_policy
         {
@@ -4358,6 +4582,12 @@ impl VoiceSession {
                     self.metrics.inc("voice_turn_heard_partially_total");
                 }
             }
+        }
+        if self.managed.is_some() {
+            self.state
+                .evidence
+                .remove(&format!("agent_final:{task_id}"));
+            return;
         }
         if let Some(mut done) = self.main_worker_done.remove(&task_id) {
             let agent = Arc::clone(&self.task_agent);
@@ -4393,7 +4623,15 @@ impl VoiceSession {
                     .clauses
                     .iter()
                     .all(|(id, _)| self.audible_ledger.heard_so_far(*id) == Some(Heard::Full));
-            policy.settled(task_id, full);
+            if let Some(m) = &mut self.managed {
+                m.settle_delivery(task_id, full, self.clock.now_us());
+                if let Some(q) = m.publish_question() {
+                    self.state.assistant_asked_question = true;
+                    self.state.expected_answer_type = Some(q.expected);
+                }
+            } else {
+                policy.settled(task_id, full);
+            }
         }
         let heard = self.heard_rendering(&turn);
         for (id, _) in &turn.clauses {
@@ -4668,7 +4906,9 @@ impl VoiceSession {
     // Session shutdown.
 
     async fn shutdown_active_work(&mut self) {
-        if let Some(policy) = &self.session_policy {
+        if let Some(m) = &self.managed {
+            m.policy.hold(true, true);
+        } else if let Some(policy) = &self.session_policy {
             policy.invalidate();
         }
         // Main turns resolve exactly once: a running turn discards here, and
@@ -4699,6 +4939,9 @@ impl VoiceSession {
         let turns: Vec<(TaskId, TurnSpeech)> = self.turn_speech.drain().collect();
         for (task_id, turn) in turns {
             self.resolve_heard_turn(task_id, turn);
+        }
+        if let Some(m) = &self.managed {
+            m.policy.invalidate();
         }
         // Tokens for acts queued but never dequeued must not outlive the
         // session either.

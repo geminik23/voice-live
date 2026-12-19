@@ -10,6 +10,9 @@ use parking_lot::Mutex;
 use serde_json::json;
 use tokio::time::{Instant, advance, timeout};
 
+#[path = "managed.rs"]
+mod managed;
+
 const LOOKUP: &str = "토요일 저녁 7시 강남 네 명 자리 찾아줘";
 const FIRST: &str = "몇 명이었지?";
 const SECOND: &str = "강남이라고 했지?";
@@ -89,6 +92,16 @@ struct Trial {
 
 impl Trial {
     fn new(progress: bool) -> Self {
+        Self::build(progress, None)
+    }
+
+    fn build(
+        progress: bool,
+        work: Option<(
+            Arc<dyn crate::session::work::WorkAgent>,
+            Arc<crate::session::work::WorkPolicy>,
+        )>,
+    ) -> Self {
         let mut config = VoiceRuntimeConfig::from_yaml_str(r#"
 observability: {event_log: false}
 tools:
@@ -105,14 +118,24 @@ speech:
         let scripts = Arc::new(Scripts::default());
         let sink = Arc::new(RecordedPlayback::default());
         let brain = semantic_brain(vec![]);
-        let (session, _) = VoiceSessionBuilder::new(
-            Arc::new(config),
-            sink.clone(),
-            Arc::new(crate::tts::fake::FakeTts::new(24000, 60, 2)),
-            scripts.clone(),
-        )
-        .with_interaction_brain(brain.clone())
-        .build();
+        let tts = Arc::new(crate::tts::fake::FakeTts::new(24000, 60, 2));
+        let builder = if let Some((conversation, policy)) = work {
+            config
+                .tools
+                .effects
+                .insert("change".into(), ToolEffect::TransactionalWrite);
+            VoiceSessionBuilder::for_work(
+                Arc::new(config),
+                sink.clone(),
+                tts,
+                scripts.clone(),
+                conversation,
+                policy,
+            )
+        } else {
+            VoiceSessionBuilder::new(Arc::new(config), sink.clone(), tts, scripts.clone())
+        };
+        let (session, _) = builder.with_interaction_brain(brain.clone()).build();
         assert!(session.semantic_mode);
         Self {
             session,
